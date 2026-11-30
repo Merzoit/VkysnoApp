@@ -302,7 +302,7 @@ class OfflineSyncRoomTest {
         v1.close()
 
         val migrated = Room.databaseBuilder(context, VkysnoDatabase::class.java, name)
-            .addMigrations(Migrations.MIGRATION_1_2)
+            .addMigrations(*Migrations.ALL)
             .allowMainThreadQueries()
             .build()
         try {
@@ -311,11 +311,28 @@ class OfflineSyncRoomTest {
             assertEquals("dev-keep", device!!.id)
             assertEquals("OPERATOR", device.role)
 
-            // New tables usable after migration.
+            // New tables usable after migration 1→2→3.
             migrated.syncStateDao().upsert(SyncStateEntity())
             assertNotNull(migrated.syncStateDao().get())
             migrated.outboxDao().insert(sampleOutbox(id = "after-mig"))
             assertEquals("after-mig", migrated.outboxDao().getById("after-mig")!!.operationId)
+            migrated.kitchenItemDao().upsert(
+                KitchenItemEntity(
+                    itemId = "item-mig",
+                    orderId = "ord",
+                    orderNumber = 1,
+                    productName = "X",
+                    quantity = 1,
+                    comment = "",
+                    stationCode = "HOT",
+                    serverStatus = "NEW",
+                    localDesiredStatus = null,
+                    createdAt = "t",
+                    updatedAtEpochMs = 1L,
+                    cachedAtEpochMs = 1L,
+                ),
+            )
+            assertEquals("item-mig", migrated.kitchenItemDao().getById("item-mig")!!.itemId)
         } finally {
             migrated.close()
             context.deleteDatabase(name)

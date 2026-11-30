@@ -13,6 +13,7 @@ import dagger.hilt.components.SingletonComponent
 import okhttp3.OkHttpClient
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
+import ru.vkysno.app.core.database.KitchenItemDao
 import ru.vkysno.app.core.database.LocalOrderDao
 import ru.vkysno.app.core.database.MenuCacheDao
 import ru.vkysno.app.core.database.Migrations
@@ -34,9 +35,11 @@ import ru.vkysno.app.data.repository.AuthRepositoryImpl
 import ru.vkysno.app.data.repository.DeviceRepositoryImpl
 import ru.vkysno.app.data.repository.KitchenRepositoryImpl
 import ru.vkysno.app.data.repository.MenuRepositoryImpl
+import ru.vkysno.app.data.repository.KitchenUpdateItemStatusUseCaseImpl
 import ru.vkysno.app.data.repository.OperatorConfirmPaymentUseCaseImpl
 import ru.vkysno.app.data.repository.OperatorCreateOrderUseCaseImpl
 import ru.vkysno.app.data.repository.OrderRepositoryImpl
+import ru.vkysno.app.domain.kitchen.KitchenUpdateItemStatusUseCase
 import ru.vkysno.app.domain.operator.OperatorConfirmPaymentUseCase
 import ru.vkysno.app.domain.operator.OperatorCreateOrderUseCase
 import ru.vkysno.app.domain.repository.AuthRepository
@@ -129,6 +132,10 @@ object DatabaseModule {
 
     @Provides
     @Singleton
+    fun provideKitchenItemDao(db: VkysnoDatabase): KitchenItemDao = db.kitchenItemDao()
+
+    @Provides
+    @Singleton
     fun provideSyncStateDao(db: VkysnoDatabase): SyncStateDao = db.syncStateDao()
 
     @Provides
@@ -174,4 +181,10 @@ abstract class RepositoryModule {
     @Binds
     @Singleton
     abstract fun bindKitchenRepository(impl: KitchenRepositoryImpl): KitchenRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindKitchenUpdateItemStatusUseCase(
+        impl: KitchenUpdateItemStatusUseCaseImpl,
+    ): KitchenUpdateItemStatusUseCase
 }

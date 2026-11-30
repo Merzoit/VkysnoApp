@@ -76,8 +76,10 @@ class OperatorConfirmPaymentUseCaseImplTest {
             database = db,
             outboxDao = db.outboxDao(),
             localOrderDao = db.localOrderDao(),
+            kitchenItemDao = db.kitchenItemDao(),
             syncStateDao = db.syncStateDao(),
             httpSender = OutboxHttpSender(api, moshi, NetworkErrorMapper(moshi)),
+            kitchenPayloadFactory = ru.vkysno.app.core.sync.KitchenStatusPayloadFactory(moshi),
             clock = SyncClock { nowMs },
         )
         payloadFactory = ConfirmPaymentPayloadFactory(moshi)

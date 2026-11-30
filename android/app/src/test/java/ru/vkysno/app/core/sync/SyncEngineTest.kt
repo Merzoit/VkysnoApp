@@ -35,6 +35,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import retrofit2.Response
+import ru.vkysno.app.core.database.KitchenItemEntity
 import ru.vkysno.app.core.database.LocalOrderEntity
 import ru.vkysno.app.core.database.LocalOrderSyncStatus
 import ru.vkysno.app.core.database.OutboxOperationEntity
@@ -79,8 +80,10 @@ class SyncEngineTest {
             database = db,
             outboxDao = db.outboxDao(),
             localOrderDao = db.localOrderDao(),
+            kitchenItemDao = db.kitchenItemDao(),
             syncStateDao = db.syncStateDao(),
             httpSender = OutboxHttpSender(api, moshi, errorMapper),
+            kitchenPayloadFactory = KitchenStatusPayloadFactory(moshi),
             clock = clock,
         )
     }
@@ -164,6 +167,7 @@ class SyncEngineTest {
 
     @Test
     fun kitchenStatus_usesEndpointAndPayload() = runBlocking {
+        insertKitchenCache("item-9")
         val payload = kitchenPayload("op-kit")
         insertOutbox(
             type = OutboxOperationType.KITCHEN_ITEM_STATUS,
@@ -295,6 +299,7 @@ class SyncEngineTest {
 
     @Test
     fun kitchenOrderStateError_noInfiniteRetry() = runBlocking {
+        insertKitchenCache("item-1")
         insertOutbox(
             OutboxOperationType.KITCHEN_ITEM_STATUS,
             kitchenPayload("op-ose"),
@@ -381,6 +386,7 @@ class SyncEngineTest {
     @Test
     fun independentOps_sentSequentially() = runBlocking {
         insertLocalOrder(createOpId = "op-1")
+        insertKitchenCache("item-1")
         insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-1"), id = "op-1", entityId = "ord-1")
         insertOutbox(
             OutboxOperationType.KITCHEN_ITEM_STATUS,
@@ -582,6 +588,7 @@ class SyncEngineTest {
 
     @Test
     fun operationIdMismatch_kitchen_failsWithoutHttp() = runBlocking {
+        insertKitchenCache("item-1")
         insertOutbox(
             OutboxOperationType.KITCHEN_ITEM_STATUS,
             kitchenPayload("wrong-kit"),
@@ -694,6 +701,25 @@ class SyncEngineTest {
                 createPayloadHash = "hash-create",
                 createdAtEpochMs = 1L,
                 updatedAtEpochMs = 1L,
+            ),
+        )
+    }
+
+    private suspend fun insertKitchenCache(itemId: String, status: String = "NEW") {
+        db.kitchenItemDao().upsert(
+            KitchenItemEntity(
+                itemId = itemId,
+                orderId = "ord-1",
+                orderNumber = 1,
+                productName = "Soup",
+                quantity = 1,
+                comment = "",
+                stationCode = "HOT",
+                serverStatus = status,
+                localDesiredStatus = "PREPARING",
+                createdAt = "t",
+                updatedAtEpochMs = 1L,
+                cachedAtEpochMs = 1L,
             ),
         )
     }

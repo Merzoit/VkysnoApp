@@ -4,8 +4,6 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
-import io.mockk.verify
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -20,32 +18,35 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import ru.vkysno.app.core.database.KitchenItemDao
+import ru.vkysno.app.core.database.KitchenItemEntity
 import ru.vkysno.app.data.remote.kitchen.KitchenRealtimeEvent
 import ru.vkysno.app.data.remote.kitchen.KitchenWebSocketClient
 import ru.vkysno.app.data.remote.kitchen.KitchenWsState
-import ru.vkysno.app.domain.model.AppError
+import ru.vkysno.app.domain.kitchen.KitchenUpdateItemStatusUseCase
+import ru.vkysno.app.domain.kitchen.KitchenUpdateResult
 import ru.vkysno.app.domain.model.KitchenBoard
 import ru.vkysno.app.domain.model.KitchenItem
 import ru.vkysno.app.domain.model.KitchenItemStatus
-import ru.vkysno.app.domain.model.KitchenStatusUpdateDraft
 import ru.vkysno.app.domain.model.RegisteredDevice
 import ru.vkysno.app.domain.repository.DeviceRepository
 import ru.vkysno.app.domain.repository.KitchenRepository
 import ru.vkysno.app.domain.repository.Result
-import ru.vkysno.app.feature.kitchen.KitchenPendingOps
+import ru.vkysno.app.feature.kitchen.KitchenOutboxState
+import ru.vkysno.app.feature.kitchen.KitchenSyncUiKind
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class KitchenBoardViewModelTest {
 
     private val dispatcher = StandardTestDispatcher()
     private lateinit var kitchenRepository: KitchenRepository
+    private lateinit var updateUseCase: KitchenUpdateItemStatusUseCase
+    private lateinit var kitchenItemDao: KitchenItemDao
+    private lateinit var outboxState: KitchenOutboxState
     private lateinit var deviceRepository: DeviceRepository
-    private lateinit var pendingOps: KitchenPendingOps
     private lateinit var webSocketClient: KitchenWebSocketClient
     private lateinit var wsEvents: MutableSharedFlow<KitchenRealtimeEvent>
     private lateinit var wsState: MutableStateFlow<KitchenWsState>
@@ -79,8 +80,10 @@ class KitchenBoardViewModelTest {
     fun setUp() {
         Dispatchers.setMain(dispatcher)
         kitchenRepository = mockk()
+        updateUseCase = mockk()
+        kitchenItemDao = mockk(relaxed = true)
+        outboxState = mockk(relaxed = true)
         deviceRepository = mockk()
-        pendingOps = KitchenPendingOps()
         webSocketClient = mockk(relaxed = true)
         wsEvents = MutableSharedFlow(extraBufferCapacity = 16)
         wsState = MutableStateFlow(KitchenWsState.Disconnected)
@@ -92,9 +95,22 @@ class KitchenBoardViewModelTest {
         coEvery { kitchenRepository.loadBoard() } returns Result.Success(
             KitchenBoard("HOT", listOf(item())),
         )
-        coEvery { kitchenRepository.getItem(any()) } answers {
-            Result.Success(item(id = firstArg(), status = KitchenItemStatus.NEW))
-        }
+        coEvery { kitchenItemDao.getById(any()) } returns KitchenItemEntity(
+            itemId = "item-1",
+            orderId = "ord",
+            orderNumber = 7,
+            productName = "Борщ",
+            quantity = 1,
+            comment = "",
+            stationCode = "HOT",
+            serverStatus = "NEW",
+            localDesiredStatus = null,
+            createdAt = "2026-11-30T12:00:00Z",
+            updatedAtEpochMs = 1L,
+            cachedAtEpochMs = 1L,
+        )
+        coEvery { outboxState.pendingForItem(any()) } returns null
+        coEvery { outboxState.syncLabel(any()) } returns KitchenSyncUiKind.Synced
     }
 
     @After
@@ -103,7 +119,14 @@ class KitchenBoardViewModelTest {
     }
 
     private fun createVm(): KitchenBoardViewModel =
-        KitchenBoardViewModel(kitchenRepository, deviceRepository, pendingOps, webSocketClient)
+        KitchenBoardViewModel(
+            kitchenRepository,
+            updateUseCase,
+            kitchenItemDao,
+            outboxState,
+            deviceRepository,
+            webSocketClient,
+        )
 
     private fun kotlinx.coroutines.test.TestScope.subscribe(vm: KitchenBoardViewModel) {
         backgroundScope.launch { vm.state.collect { } }
@@ -111,232 +134,66 @@ class KitchenBoardViewModelTest {
     }
 
     @Test
-    fun `unknown result retry sends same operation id and payload`() = runTest(dispatcher) {
-        val drafts = mutableListOf<KitchenStatusUpdateDraft>()
-        coEvery { kitchenRepository.updateStatus(capture(drafts)) } returnsMany listOf(
-            Result.Failure(AppError.Network("down")),
-            Result.Success(item(status = KitchenItemStatus.PREPARING)),
-        )
-        val vm = createVm()
-        subscribe(vm)
-
-        vm.changeStatus("item-1", KitchenItemStatus.PREPARING)
-        advanceUntilIdle()
-        assertTrue(pendingOps.get("item-1")!!.unknownResult)
-        // Server still NEW — no optimistic update.
-        assertEquals(KitchenItemStatus.NEW, vm.state.value.newItems.single().item.status)
-
-        vm.changeStatus("item-1", KitchenItemStatus.PREPARING)
-        advanceUntilIdle()
-        assertEquals(2, drafts.size)
-        assertEquals(drafts[0], drafts[1])
-        assertNull(pendingOps.get("item-1"))
-        assertEquals(KitchenItemStatus.PREPARING, vm.state.value.preparingItems.single().item.status)
-    }
-
-    @Test
-    fun `unknown result different target does not mint new uuid`() = runTest(dispatcher) {
-        coEvery { kitchenRepository.updateStatus(any()) } returns Result.Failure(AppError.Timeout)
+    fun `changeStatus goes through outbox use case not repository updateStatus`() = runTest(dispatcher) {
+        coEvery { updateUseCase.execute("item-1", KitchenItemStatus.PREPARING) } returns
+            KitchenUpdateResult.Confirmed(item(status = KitchenItemStatus.PREPARING))
         val vm = createVm()
         subscribe(vm)
         vm.changeStatus("item-1", KitchenItemStatus.PREPARING)
         advanceUntilIdle()
-        val opId = pendingOps.get("item-1")!!.operationId
-
-        vm.changeStatus("item-1", KitchenItemStatus.CANCELLED)
-        advanceUntilIdle()
-        coVerify(exactly = 1) { kitchenRepository.updateStatus(any()) }
-        assertEquals(opId, pendingOps.get("item-1")!!.operationId)
-        assertEquals(KitchenItemStatus.PREPARING, pendingOps.get("item-1")!!.targetStatus)
-        assertTrue(vm.state.value.actionMessage!!.contains("предыдущую операцию", ignoreCase = true))
+        coVerify(exactly = 1) { updateUseCase.execute("item-1", KitchenItemStatus.PREPARING) }
+        coVerify(exactly = 0) { kitchenRepository.updateStatus(any()) }
+        assertEquals(KitchenItemStatus.PREPARING, vm.state.value.preparingItems.first().item.status)
     }
 
     @Test
-    fun `snapshot confirms target and clears pending`() = runTest(dispatcher) {
-        coEvery { kitchenRepository.updateStatus(any()) } returns Result.Failure(AppError.Server(500, "x"))
+    fun `awaiting sync shows local save message without treating as server confirm`() = runTest(dispatcher) {
+        coEvery { updateUseCase.execute(any(), any()) } returns KitchenUpdateResult.AwaitingSync(
+            item = item(),
+            operationId = "op-1",
+            targetStatus = KitchenItemStatus.PREPARING,
+        )
+        coEvery { outboxState.syncLabel(any()) } returns KitchenSyncUiKind.AwaitingSend
+        coEvery { kitchenItemDao.getById(any()) } returns KitchenItemEntity(
+            itemId = "item-1",
+            orderId = "ord",
+            orderNumber = 7,
+            productName = "Борщ",
+            quantity = 1,
+            comment = "",
+            stationCode = "HOT",
+            serverStatus = "NEW",
+            localDesiredStatus = "PREPARING",
+            createdAt = "2026-11-30T12:00:00Z",
+            updatedAtEpochMs = 1L,
+            cachedAtEpochMs = 1L,
+        )
         val vm = createVm()
         subscribe(vm)
         vm.changeStatus("item-1", KitchenItemStatus.PREPARING)
         advanceUntilIdle()
-        assertTrue(pendingOps.get("item-1")!!.unknownResult)
-
-        coEvery { kitchenRepository.loadBoard() } returns Result.Success(
-            KitchenBoard("HOT", listOf(item(status = KitchenItemStatus.PREPARING))),
-        )
-        vm.refresh()
-        advanceUntilIdle()
-        assertNull(pendingOps.get("item-1"))
-        assertEquals(1, vm.state.value.preparingItems.size)
+        assertTrue(vm.state.value.actionMessage!!.contains("локально", ignoreCase = true))
+        // Still in NEW column by server status.
+        assertTrue(vm.state.value.newItems.any { it.item.id == "item-1" })
+        assertTrue(vm.state.value.preparingItems.isEmpty())
     }
 
     @Test
-    fun `snapshot does not confirm target keeps pending`() = runTest(dispatcher) {
-        coEvery { kitchenRepository.updateStatus(any()) } returns Result.Failure(AppError.Network("n"))
+    fun `ws refresh does not call updateStatus`() = runTest(dispatcher) {
         val vm = createVm()
         subscribe(vm)
-        vm.changeStatus("item-1", KitchenItemStatus.PREPARING)
+        wsEvents.emit(KitchenRealtimeEvent.ItemStatusChanged("item-1", "PREPARING"))
         advanceUntilIdle()
-        val opId = pendingOps.get("item-1")!!.operationId
-
-        coEvery { kitchenRepository.loadBoard() } returns Result.Success(
-            KitchenBoard("HOT", listOf(item(status = KitchenItemStatus.NEW))),
-        )
-        vm.refresh()
-        advanceUntilIdle()
-        assertEquals(opId, pendingOps.get("item-1")!!.operationId)
+        coVerify(atLeast = 2) { kitchenRepository.loadBoard() }
+        coVerify(exactly = 0) { kitchenRepository.updateStatus(any()) }
+        coVerify(exactly = 0) { updateUseCase.execute(any(), any()) }
     }
 
     @Test
-    fun `idempotency conflict blocks new operations`() = runTest(dispatcher) {
-        coEvery { kitchenRepository.updateStatus(any()) } returns Result.Failure(
-            AppError.Conflict("IDEMPOTENCY_CONFLICT", "conflict"),
-        )
-        coEvery { kitchenRepository.getItem("item-1") } returns Result.Success(item())
+    fun `columns use server status not desired`() = runTest(dispatcher) {
         val vm = createVm()
         subscribe(vm)
-        vm.changeStatus("item-1", KitchenItemStatus.PREPARING)
-        advanceUntilIdle()
-        assertTrue(pendingOps.get("item-1")!!.idempotencyConflict)
-
-        vm.changeStatus("item-1", KitchenItemStatus.CANCELLED)
-        advanceUntilIdle()
-        coVerify(exactly = 1) { kitchenRepository.updateStatus(any()) }
-        assertTrue(vm.state.value.newItems.single().idempotencyConflict)
-        assertTrue(vm.state.value.newItems.single().actions.isEmpty())
-    }
-
-    @Test
-    fun `ORDER_STATE_ERROR refreshes item and clears pending`() = runTest(dispatcher) {
-        coEvery { kitchenRepository.loadBoard() } returns Result.Success(
-            KitchenBoard("HOT", listOf(item(status = KitchenItemStatus.PREPARING))),
-        )
-        coEvery { kitchenRepository.updateStatus(any()) } returns Result.Failure(
-            AppError.Conflict("ORDER_STATE_ERROR", "bad"),
-        )
-        coEvery { kitchenRepository.getItem("item-1") } returns Result.Success(
-            item(status = KitchenItemStatus.PREPARING),
-        )
-        val vm = createVm()
-        subscribe(vm)
-        vm.changeStatus("item-1", KitchenItemStatus.READY)
-        advanceUntilIdle()
-        assertNull(pendingOps.get("item-1"))
-        coVerify(exactly = 1) { kitchenRepository.getItem("item-1") }
-        assertEquals(KitchenItemStatus.PREPARING, vm.state.value.preparingItems.single().item.status)
-    }
-
-    @Test
-    fun `server failure does not optimistic update`() = runTest(dispatcher) {
-        coEvery { kitchenRepository.updateStatus(any()) } returns Result.Failure(AppError.Server(503, "x"))
-        val vm = createVm()
-        subscribe(vm)
-        vm.changeStatus("item-1", KitchenItemStatus.PREPARING)
-        advanceUntilIdle()
-        assertEquals(KitchenItemStatus.NEW, vm.state.value.newItems.single().item.status)
-        assertTrue(pendingOps.get("item-1")!!.unknownResult)
-    }
-
-    @Test
-    fun `websocket event triggers REST refresh without duplicates`() = runTest(dispatcher) {
-        val vm = createVm()
-        subscribe(vm)
-        coVerify(exactly = 1) { kitchenRepository.loadBoard() }
-
-        coEvery { kitchenRepository.loadBoard() } returns Result.Success(
-            KitchenBoard("HOT", listOf(item("item-1"), item("item-2"))),
-        )
-        wsEvents.emit(KitchenRealtimeEvent.ItemsCreated("ord", listOf("item-2")))
-        advanceUntilIdle()
-        wsEvents.emit(KitchenRealtimeEvent.ItemStatusChanged("item-2", "PREPARING"))
-        advanceUntilIdle()
-        coVerify(atLeast = 3) { kitchenRepository.loadBoard() }
-        val ids = (
-            vm.state.value.newItems +
-                vm.state.value.preparingItems +
-                vm.state.value.readyItems
-            ).map { it.item.id }
-        assertEquals(ids.distinct(), ids)
-        assertEquals(2, ids.size)
-    }
-
-    @Test
-    fun `WS unavailable REST refresh and status update still work`() = runTest(dispatcher) {
-        wsState.value = KitchenWsState.Failed
-        coEvery { kitchenRepository.updateStatus(any()) } returns Result.Success(
-            item(status = KitchenItemStatus.PREPARING),
-        )
-        val vm = createVm()
-        subscribe(vm)
-        assertEquals(KitchenWsState.Failed, vm.state.value.wsState)
-
-        vm.refresh()
-        advanceUntilIdle()
-        assertTrue(vm.state.value.restOnline)
-
-        vm.changeStatus("item-1", KitchenItemStatus.PREPARING)
-        advanceUntilIdle()
-        assertEquals(1, vm.state.value.preparingItems.size)
-        coVerify(atLeast = 1) { kitchenRepository.updateStatus(any()) }
-    }
-
-    @Test
-    fun `view model starts websocket and REST works when WS failed`() = runTest(dispatcher) {
-        wsState.value = KitchenWsState.Failed
-        val vm = createVm()
-        subscribe(vm)
-        verify(exactly = 1) { webSocketClient.start() }
-        assertEquals(KitchenWsState.Failed, vm.state.value.wsState)
-        assertTrue(vm.state.value.restOnline)
-        assertEquals(1, vm.state.value.newItems.size)
-    }
-
-    @Test
-    fun `unknown result UI exposes only pending target action`() = runTest(dispatcher) {
-        coEvery { kitchenRepository.updateStatus(any()) } returns Result.Failure(AppError.Network("n"))
-        val vm = createVm()
-        subscribe(vm)
-        vm.changeStatus("item-1", KitchenItemStatus.PREPARING)
-        advanceUntilIdle()
-        val ui = vm.state.value.newItems.single()
-        assertTrue(ui.unknownResult)
-        assertEquals(listOf(KitchenItemStatus.PREPARING), ui.actions)
-        assertFalse(ui.actions.contains(KitchenItemStatus.CANCELLED))
-    }
-
-    @Test
-    fun `in-flight pending survives target snapshot until unknown then reconciles`() = runTest(dispatcher) {
-        val updateResult = CompletableDeferred<Result<KitchenItem>>()
-        coEvery { kitchenRepository.updateStatus(any()) } coAnswers { updateResult.await() }
-
-        val vm = createVm()
-        subscribe(vm)
-
-        vm.changeStatus("item-1", KitchenItemStatus.PREPARING)
-        advanceUntilIdle()
-
-        val pendingDuringFlight = pendingOps.get("item-1")
-        assertNotNull(pendingDuringFlight)
-        assertFalse(pendingDuringFlight!!.unknownResult)
-        val opId = pendingDuringFlight.operationId
-
-        coEvery { kitchenRepository.loadBoard() } returns Result.Success(
-            KitchenBoard("HOT", listOf(item(status = KitchenItemStatus.PREPARING))),
-        )
-        vm.refresh()
-        advanceUntilIdle()
-
-        // Snapshot already shows PREPARING, but REST update is still in-flight — keep pending.
-        assertEquals(opId, pendingOps.get("item-1")!!.operationId)
-        assertFalse(pendingOps.get("item-1")!!.unknownResult)
-
-        coEvery { kitchenRepository.getItem("item-1") } returns Result.Success(
-            item(status = KitchenItemStatus.PREPARING),
-        )
-        updateResult.complete(Result.Failure(AppError.Network("down")))
-        advanceUntilIdle()
-
-        // After unknown classification, reconciliation against confirmed target clears pending.
-        assertNull(pendingOps.get("item-1"))
-        assertEquals(KitchenItemStatus.PREPARING, vm.state.value.preparingItems.single().item.status)
+        assertFalse(vm.state.value.newItems.isEmpty())
+        assertTrue(vm.state.value.preparingItems.isEmpty())
     }
 }

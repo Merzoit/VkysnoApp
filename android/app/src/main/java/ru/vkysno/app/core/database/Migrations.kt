@@ -193,5 +193,41 @@ object Migrations {
         }
     }
 
-    val ALL = arrayOf(MIGRATION_1_2)
+    val MIGRATION_2_3 = object : Migration(2, 3) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS `kitchen_item_cache` (
+                  `itemId` TEXT NOT NULL,
+                  `orderId` TEXT NOT NULL,
+                  `orderNumber` INTEGER NOT NULL,
+                  `productName` TEXT NOT NULL,
+                  `quantity` INTEGER NOT NULL,
+                  `comment` TEXT NOT NULL,
+                  `stationCode` TEXT NOT NULL,
+                  `serverStatus` TEXT NOT NULL,
+                  `localDesiredStatus` TEXT,
+                  `createdAt` TEXT NOT NULL,
+                  `updatedAtEpochMs` INTEGER NOT NULL,
+                  `cachedAtEpochMs` INTEGER NOT NULL,
+                  PRIMARY KEY(`itemId`)
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_kitchen_item_cache_stationCode` ON `kitchen_item_cache` (`stationCode`)",
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_kitchen_item_cache_serverStatus` ON `kitchen_item_cache` (`serverStatus`)",
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_kitchen_item_cache_orderId` ON `kitchen_item_cache` (`orderId`)",
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_kitchen_item_cache_updatedAtEpochMs` ON `kitchen_item_cache` (`updatedAtEpochMs`)",
+            )
+        }
+    }
+
+    val ALL = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
 }

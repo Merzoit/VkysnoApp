@@ -36,6 +36,15 @@ abstract class OutboxDao {
     @Query(
         """
         SELECT * FROM outbox_operation
+        WHERE dependsOnOperationId = :operationId
+        ORDER BY createdAtEpochMs ASC
+        """,
+    )
+    abstract suspend fun getDependents(operationId: String): List<OutboxOperationEntity>
+
+    @Query(
+        """
+        SELECT * FROM outbox_operation
         WHERE status IN ('PENDING', 'RETRY_WAIT', 'UNKNOWN_RESULT')
           AND (nextRetryAtEpochMs IS NULL OR nextRetryAtEpochMs <= :nowEpochMs)
           AND (

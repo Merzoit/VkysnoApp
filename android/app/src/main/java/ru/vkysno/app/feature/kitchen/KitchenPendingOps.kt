@@ -25,8 +25,9 @@ data class PendingReconcileResult(
 )
 
 /**
- * In-memory pending kitchen status operations for identical retries.
- * One unfinished operation per itemId. Not persisted (offline sync out of scope).
+ * Legacy in-memory pending ops (kept for unit tests of begin/reuse semantics).
+ * Production Kitchen Board uses durable Outbox via [KitchenUpdateItemStatusUseCase]
+ * and [KitchenOutboxState] (stage 6.6).
  */
 @Singleton
 class KitchenPendingOps @Inject constructor() {

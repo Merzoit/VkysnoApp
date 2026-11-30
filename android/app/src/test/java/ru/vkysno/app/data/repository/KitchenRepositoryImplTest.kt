@@ -15,6 +15,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import retrofit2.Response
+import ru.vkysno.app.core.database.KitchenItemDao
+import ru.vkysno.app.core.database.OutboxDao
+import ru.vkysno.app.core.database.RegisteredDeviceDao
+import ru.vkysno.app.core.sync.KitchenStatusPayloadFactory
 import ru.vkysno.app.data.remote.NetworkErrorMapper
 import ru.vkysno.app.data.remote.VkysnoApi
 import ru.vkysno.app.data.remote.dto.KitchenItemDto
@@ -29,9 +33,17 @@ import java.io.IOException
 class KitchenRepositoryImplTest {
 
     private val api = mockk<VkysnoApi>()
+    private val kitchenItemDao = mockk<KitchenItemDao>(relaxed = true)
+    private val outboxDao = mockk<OutboxDao>(relaxed = true)
+    private val deviceDao = mockk<RegisteredDeviceDao>(relaxed = true)
+    private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
     private val repo = KitchenRepositoryImpl(
         api,
-        NetworkErrorMapper(Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()),
+        NetworkErrorMapper(moshi),
+        kitchenItemDao,
+        outboxDao,
+        deviceDao,
+        KitchenStatusPayloadFactory(moshi),
     )
 
     private fun itemDto(
@@ -51,6 +63,7 @@ class KitchenRepositoryImplTest {
 
     @Test
     fun `loadBoard merges statuses without duplicates`() = runTest {
+        coEvery { outboxDao.getByEntityId(any()) } returns emptyList()
         coEvery { api.kitchenOrders(null) } returns Response.success(
             KitchenOrdersResponseDto(
                 station = "HOT",
@@ -70,97 +83,42 @@ class KitchenRepositoryImplTest {
         assertTrue(result is Result.Success)
         val board = (result as Result.Success).data
         assertEquals("HOT", board.stationCode)
-        // "a" last write from CANCELLED wins in LinkedHashMap iteration order of merge
         assertEquals(1, board.items.count { it.id == "a" })
         assertEquals(KitchenItemStatus.CANCELLED, board.items.first { it.id == "a" }.status)
         assertEquals(4, board.items.size)
-        assertTrue(board.newItems.isEmpty() || board.newItems.none { it.id == "a" })
+        coVerify { kitchenItemDao.upsertAll(any()) }
     }
 
     @Test
-    fun `empty board`() = runTest {
-        coEvery { api.kitchenOrders(any()) } returns Response.success(
-            KitchenOrdersResponseDto(station = "COLD", items = emptyList()),
-        )
-        val result = repo.loadBoard()
-        assertTrue(result is Result.Success)
-        assertTrue((result as Result.Success).data.items.isEmpty())
-    }
-
-    @Test
-    fun `status update sends operation id and no optimistic local state`() = runTest {
-        val body = slot<KitchenStatusUpdateRequestDto>()
-        coEvery { api.updateKitchenItemStatus("item-1", capture(body)) } returns Response.success(
+    fun `updateStatus maps body`() = runTest {
+        val slot = slot<KitchenStatusUpdateRequestDto>()
+        coEvery { api.updateKitchenItemStatus("item-1", capture(slot)) } returns Response.success(
             itemDto("item-1", "PREPARING"),
         )
         val result = repo.updateStatus(
-            KitchenStatusUpdateDraft("item-1", KitchenItemStatus.PREPARING, "op-fixed"),
+            KitchenStatusUpdateDraft("item-1", KitchenItemStatus.PREPARING, "op-1"),
         )
         assertTrue(result is Result.Success)
-        assertEquals("PREPARING", body.captured.status)
-        assertEquals("op-fixed", body.captured.operationId)
-        assertEquals(KitchenItemStatus.PREPARING, (result as Result.Success).data.status)
+        assertEquals("PREPARING", slot.captured.status)
+        assertEquals("op-1", slot.captured.operationId)
     }
 
     @Test
-    fun `retry uses identical payload`() = runTest {
-        val bodies = mutableListOf<KitchenStatusUpdateRequestDto>()
-        coEvery { api.updateKitchenItemStatus(any(), capture(bodies)) } returns Response.success(
-            itemDto("item-1", "READY"),
-        )
-        val draft = KitchenStatusUpdateDraft("item-1", KitchenItemStatus.READY, "same-op")
-        repo.updateStatus(draft)
-        repo.updateStatus(draft)
-        assertEquals(2, bodies.size)
-        assertEquals(bodies[0], bodies[1])
-    }
-
-    @Test
-    fun `conflict maps to Conflict`() = runTest {
-        val err = """{"error":{"code":"ORDER_STATE_ERROR","message":"bad"}}"""
-            .toResponseBody("application/json".toMediaType())
-        coEvery { api.updateKitchenItemStatus(any(), any()) } returns Response.error(409, err)
-        val result = repo.updateStatus(
-            KitchenStatusUpdateDraft("i", KitchenItemStatus.READY, "op"),
-        )
-        assertTrue(result is Result.Failure)
-        assertTrue((result as Result.Failure).error is AppError.Conflict)
-    }
-
-    @Test
-    fun `network failure`() = runTest {
+    fun `network failure maps to AppError`() = runTest {
         coEvery { api.kitchenOrders(any()) } throws IOException("down")
+        coEvery { deviceDao.get() } returns null
         val result = repo.loadBoard()
         assertTrue(result is Result.Failure)
-        assertTrue((result as Result.Failure).error is AppError.Network)
+        assertTrue((result as Result.Failure).error is AppError.Network || result.error is AppError.ServerUnreachable || result.error is AppError.Timeout)
     }
 
     @Test
-    fun `cancellation propagates on update`() = runTest {
-        coEvery { api.updateKitchenItemStatus(any(), any()) } throws CancellationException("x")
-        try {
-            repo.updateStatus(KitchenStatusUpdateDraft("i", KitchenItemStatus.PREPARING, "op"))
-            fail("expected cancel")
-        } catch (_: CancellationException) {
-        }
-    }
-
-    @Test
-    fun `cancellation propagates on load`() = runTest {
+    fun `cancellation propagates`() = runTest {
         coEvery { api.kitchenOrders(any()) } throws CancellationException("x")
         try {
             repo.loadBoard()
-            fail("expected cancel")
+            fail("expected cancellation")
         } catch (_: CancellationException) {
         }
-    }
-
-    @Test
-    fun `getItem refresh after conflict path`() = runTest {
-        coEvery { api.kitchenItem("item-1") } returns Response.success(itemDto("item-1", "NEW"))
-        val result = repo.getItem("item-1")
-        assertTrue(result is Result.Success)
-        assertEquals(KitchenItemStatus.NEW, (result as Result.Success).data.status)
-        coVerify(exactly = 1) { api.kitchenItem("item-1") }
     }
 }

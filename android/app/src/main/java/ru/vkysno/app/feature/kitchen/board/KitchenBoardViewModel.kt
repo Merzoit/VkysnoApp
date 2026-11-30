@@ -10,23 +10,22 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import ru.vkysno.app.core.database.KitchenItemDao
 import ru.vkysno.app.data.remote.kitchen.KitchenRealtimeEvent
 import ru.vkysno.app.data.remote.kitchen.KitchenWebSocketClient
 import ru.vkysno.app.data.remote.kitchen.KitchenWsState
 import ru.vkysno.app.domain.kitchen.KitchenAccess
-import ru.vkysno.app.domain.kitchen.KitchenStatusErrorClassifier
-import ru.vkysno.app.domain.model.AppError
+import ru.vkysno.app.domain.kitchen.KitchenUpdateItemStatusUseCase
+import ru.vkysno.app.domain.kitchen.KitchenUpdateResult
 import ru.vkysno.app.domain.model.KitchenItem
 import ru.vkysno.app.domain.model.KitchenItemStatus
-import ru.vkysno.app.domain.model.KitchenStatusUpdateDraft
 import ru.vkysno.app.domain.model.KitchenStatusTransitions
 import ru.vkysno.app.domain.model.PendingKitchenStatusOp
-import ru.vkysno.app.domain.operator.OperationErrorKind
 import ru.vkysno.app.domain.repository.DeviceRepository
 import ru.vkysno.app.domain.repository.KitchenRepository
 import ru.vkysno.app.domain.repository.Result
-import ru.vkysno.app.feature.kitchen.BeginStatusOpResult
-import ru.vkysno.app.feature.kitchen.KitchenPendingOps
+import ru.vkysno.app.feature.kitchen.KitchenOutboxState
+import ru.vkysno.app.feature.kitchen.KitchenSyncUiKind
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
@@ -56,13 +55,19 @@ data class KitchenItemUi(
     val pendingTarget: KitchenItemStatus?,
     val actions: List<KitchenItemStatus>,
     val statusHint: String? = null,
+    val syncKind: KitchenSyncUiKind = KitchenSyncUiKind.Synced,
+    /** Server-confirmed status (never optimistic). */
+    val serverStatus: KitchenItemStatus = KitchenItemStatus.NEW,
+    val localDesiredStatus: KitchenItemStatus? = null,
 )
 
 @HiltViewModel
 class KitchenBoardViewModel @Inject constructor(
     private val kitchenRepository: KitchenRepository,
+    private val updateStatusUseCase: KitchenUpdateItemStatusUseCase,
+    private val kitchenItemDao: KitchenItemDao,
+    private val outboxState: KitchenOutboxState,
     private val deviceRepository: DeviceRepository,
-    private val pendingOps: KitchenPendingOps,
     private val webSocketClient: KitchenWebSocketClient,
 ) : ViewModel() {
 
@@ -70,29 +75,32 @@ class KitchenBoardViewModel @Inject constructor(
     private val stationCode = MutableStateFlow("")
     private val local = MutableStateFlow(LocalSlice(isLoading = true))
     private val inFlightIds = MutableStateFlow<Set<String>>(emptySet())
+    private val pendingById = MutableStateFlow<Map<String, PendingKitchenStatusOp>>(emptyMap())
+    private val syncById = MutableStateFlow<Map<String, KitchenSyncUiKind>>(emptyMap())
+    private val desiredById = MutableStateFlow<Map<String, KitchenItemStatus?>>(emptyMap())
     private val inFlightGuard = ConcurrentHashMap.newKeySet<String>()
 
     val state: StateFlow<KitchenBoardUiState> = combine(
-        combine(
-            combine(items, stationCode, local, inFlightIds) { itemList, station, loc, inFlight ->
-                BoardSlice(itemList, station, loc, inFlight)
-            },
-            pendingOps.revision,
-        ) { board, _ -> board },
+        combine(items, stationCode, local, inFlightIds) { itemList, station, loc, inFlight ->
+            BoardSlice(itemList, station, loc, inFlight)
+        },
+        combine(pendingById, syncById, desiredById) { p, s, d -> Triple(p, s, d) },
         webSocketClient.state,
         deviceRepository.registeredDevice,
-    ) { board, ws, device ->
+    ) { board, pendingTriple, ws, device ->
+        val (pendingMap, syncMap, desiredMap) = pendingTriple
         val accessDenied = when {
             !KitchenAccess.canOpenKitchenUi(device) -> KitchenAccess.denialMessage(device)
             else -> null
         }
-        val uiItems = board.itemList.map { toUi(it, board.inFlight) }
+        val uiItems = board.itemList.map { toUi(it, board.inFlight, pendingMap, syncMap, desiredMap) }
+        // Columns use server-confirmed status only (desired shown via badges).
         KitchenBoardUiState(
             stationCode = board.station.ifBlank { KitchenAccess.stationCode(device).orEmpty() },
-            newItems = uiItems.filter { it.item.status == KitchenItemStatus.NEW },
-            preparingItems = uiItems.filter { it.item.status == KitchenItemStatus.PREPARING },
-            readyItems = uiItems.filter { it.item.status == KitchenItemStatus.READY },
-            cancelledItems = uiItems.filter { it.item.status == KitchenItemStatus.CANCELLED },
+            newItems = uiItems.filter { it.serverStatus == KitchenItemStatus.NEW },
+            preparingItems = uiItems.filter { it.serverStatus == KitchenItemStatus.PREPARING },
+            readyItems = uiItems.filter { it.serverStatus == KitchenItemStatus.READY },
+            cancelledItems = uiItems.filter { it.serverStatus == KitchenItemStatus.CANCELLED },
             isLoading = board.local.isLoading,
             errorMessage = board.local.errorMessage,
             actionMessage = board.local.actionMessage,
@@ -139,7 +147,7 @@ class KitchenBoardViewModel @Inject constructor(
                 is Result.Success -> {
                     stationCode.value = result.data.stationCode
                     items.value = result.data.items
-                    applyReconcile(result.data.items)
+                    reloadPendingOverlays(result.data.items.map { it.id })
                     local.update {
                         it.copy(
                             isLoading = false,
@@ -150,6 +158,7 @@ class KitchenBoardViewModel @Inject constructor(
                     }
                 }
                 is Result.Failure -> {
+                    // Offline: try station cache (repo may already have returned Success via fallback).
                     local.update {
                         it.copy(
                             isLoading = false,
@@ -167,56 +176,74 @@ class KitchenBoardViewModel @Inject constructor(
         inFlightIds.update { it + itemId }
         viewModelScope.launch {
             try {
+                val cached = kitchenItemDao.getById(itemId)
                 val current = items.value.firstOrNull { it.id == itemId }
-                if (current == null) {
+                if (cached == null && current == null) {
+                    local.update {
+                        it.copy(actionMessage = "Позиция ещё не в локальном кеше — обновите доску")
+                    }
                     refreshItem(itemId)
                     return@launch
                 }
-                if (!KitchenStatusTransitions.canTransition(current.status, target) &&
-                    current.status != target
+                val serverStatus = KitchenItemStatus.parse(cached?.serverStatus ?: current!!.status.name)
+                    ?: current!!.status
+                val desired = cached?.localDesiredStatus?.let { KitchenItemStatus.parse(it) }
+                val effective = desired ?: serverStatus
+                if (!KitchenStatusTransitions.canTransition(effective, target) &&
+                    effective != target
                 ) {
                     local.update {
-                        it.copy(actionMessage = "Переход ${current.status} → $target недопустим")
+                        it.copy(actionMessage = "Переход $effective → $target недопустим")
                     }
-                    refreshItem(itemId)
                     return@launch
                 }
 
-                when (
-                    val begin = pendingOps.beginOrReuse(
-                        itemId = itemId,
-                        targetStatus = target,
-                        baselineStatus = current.status,
-                    )
-                ) {
-                    is BeginStatusOpResult.BlockedByIdempotencyConflict -> {
+                when (val outcome = updateStatusUseCase.execute(itemId, target)) {
+                    is KitchenUpdateResult.Confirmed -> {
+                        upsertItem(outcome.item)
+                        reloadPendingOverlays(listOf(itemId))
                         local.update {
                             it.copy(
-                                actionMessage = "Конфликт идемпотентности по позиции. " +
-                                    "Все действия заблокированы — новую операцию создавать нельзя.",
+                                actionMessage = null,
+                                lastUpdatedAt = Instant.now().toString(),
+                                restOnline = true,
                             )
                         }
-                        return@launch
                     }
-                    is BeginStatusOpResult.BlockedByPendingOperation -> {
+                    is KitchenUpdateResult.AwaitingSync -> {
+                        upsertItem(outcome.item)
+                        reloadPendingOverlays(listOf(itemId))
                         local.update {
                             it.copy(
-                                actionMessage = "Сначала разрешите предыдущую операцию " +
-                                    "(${begin.op.targetStatus}). Результат прошлого запроса неизвестен " +
-                                    "или операция ещё не завершена. Новый UUID не создан.",
+                                actionMessage = "Действие сохранено локально, ожидает синхронизации " +
+                                    "(${outcome.targetStatus}).",
+                                restOnline = false,
                             )
                         }
-                        return@launch
                     }
-                    is BeginStatusOpResult.Created,
-                    is BeginStatusOpResult.Reused,
-                    -> {
-                        val pending = when (begin) {
-                            is BeginStatusOpResult.Created -> begin.op
-                            is BeginStatusOpResult.Reused -> begin.op
-                            else -> error("unreachable")
+                    is KitchenUpdateResult.UnknownResult -> {
+                        upsertItem(outcome.item)
+                        reloadPendingOverlays(listOf(itemId))
+                        local.update {
+                            it.copy(
+                                actionMessage = "Результат смены статуса неизвестен. " +
+                                    "Повторите то же действие — operation_id не изменится.",
+                                restOnline = false,
+                            )
                         }
-                        submitStatusUpdate(pending)
+                    }
+                    is KitchenUpdateResult.Conflict -> {
+                        upsertItem(outcome.item)
+                        reloadPendingOverlays(listOf(itemId))
+                        local.update {
+                            it.copy(actionMessage = outcome.message)
+                        }
+                    }
+                    is KitchenUpdateResult.Failed -> {
+                        reloadPendingOverlays(listOf(itemId))
+                        local.update {
+                            it.copy(actionMessage = "Статус не изменён: ${outcome.error.toUserMessage()}")
+                        }
                     }
                 }
             } finally {
@@ -226,111 +253,36 @@ class KitchenBoardViewModel @Inject constructor(
         }
     }
 
-    private suspend fun submitStatusUpdate(pending: PendingKitchenStatusOp) {
-        // No optimistic update — wait for server confirmation.
-        val draft = KitchenStatusUpdateDraft(
-            itemId = pending.itemId,
-            targetStatus = pending.targetStatus,
-            operationId = pending.operationId,
-        )
-        when (val result = kitchenRepository.updateStatus(draft)) {
-            is Result.Success -> {
-                pendingOps.clear(pending.itemId)
-                upsertItem(result.data)
-                local.update {
-                    it.copy(
-                        actionMessage = null,
-                        lastUpdatedAt = Instant.now().toString(),
-                        restOnline = true,
-                    )
-                }
-            }
-            is Result.Failure -> handleStatusFailure(pending.itemId, result.error)
+    private suspend fun reloadPendingOverlays(itemIds: Collection<String>) {
+        val pending = mutableMapOf<String, PendingKitchenStatusOp>()
+        val sync = mutableMapOf<String, KitchenSyncUiKind>()
+        val desired = mutableMapOf<String, KitchenItemStatus?>()
+        for (id in itemIds) {
+            outboxState.pendingForItem(id)?.let { pending[id] = it }
+            sync[id] = outboxState.syncLabel(id)
+            desired[id] = kitchenItemDao.getById(id)?.localDesiredStatus
+                ?.let { KitchenItemStatus.parse(it) }
         }
-    }
-
-    private suspend fun handleStatusFailure(itemId: String, error: AppError) {
-        when (KitchenStatusErrorClassifier.classify(error)) {
-            OperationErrorKind.UnknownOutcome -> {
-                pendingOps.markUnknown(itemId)
-                // Now that the outcome is unknown, reconcile against authoritative state.
-                val serverItems = when (val fetched = kitchenRepository.getItem(itemId)) {
-                    is Result.Success -> {
-                        upsertItem(fetched.data)
-                        listOf(fetched.data)
-                    }
-                    is Result.Failure -> items.value
-                }
-                applyReconcile(serverItems)
-                if (pendingOps.get(itemId) == null) {
-                    local.update {
-                        it.copy(
-                            actionMessage = null,
-                            restOnline = error !is AppError.Unauthorized,
-                            lastUpdatedAt = Instant.now().toString(),
-                        )
-                    }
-                } else if (local.value.actionMessage == null ||
-                    local.value.actionMessage?.contains("незавершённая операция") != true
-                ) {
-                    local.update {
-                        it.copy(
-                            actionMessage = "Результат смены статуса неизвестен. " +
-                                "Повторите то же действие — operation_id не изменится.",
-                            restOnline = error !is AppError.Unauthorized,
-                        )
-                    }
-                } else {
-                    local.update {
-                        it.copy(restOnline = error !is AppError.Unauthorized)
-                    }
-                }
-            }
-            OperationErrorKind.IdempotencyConflict -> {
-                pendingOps.markIdempotencyConflict(itemId)
-                refreshItem(itemId)
-                local.update {
-                    it.copy(
-                        actionMessage = "Конфликт идемпотентности (${(error as? AppError.Conflict)?.code}). " +
-                            "Операция сохранена, новую создавать нельзя.",
-                    )
-                }
-            }
-            OperationErrorKind.FinalFailure -> {
-                pendingOps.clear(itemId)
-                refreshItem(itemId)
-                local.update {
-                    it.copy(actionMessage = "Статус не изменён: ${error.toUserMessage()}")
-                }
-            }
-        }
+        // Merge into existing maps for other items.
+        pendingById.update { old -> old.filterKeys { it !in itemIds } + pending }
+        syncById.update { old -> old.filterKeys { it !in itemIds } + sync }
+        desiredById.update { old -> old.filterKeys { it !in itemIds } + desired }
     }
 
     private suspend fun refreshItem(itemId: String) {
         when (val result = kitchenRepository.getItem(itemId)) {
             is Result.Success -> {
                 upsertItem(result.data)
-                applyReconcile(listOf(result.data))
+                reloadPendingOverlays(listOf(itemId))
             }
             is Result.Failure -> {
-                if (result.error is AppError.Server && result.error.httpCode == 404) {
+                if (result.error is ru.vkysno.app.domain.model.AppError.Server &&
+                    result.error.httpCode == 404
+                ) {
                     items.update { list -> list.filterNot { it.id == itemId } }
                 } else {
                     refresh(silent = true)
                 }
-            }
-        }
-    }
-
-    private fun applyReconcile(serverItems: Collection<KitchenItem>) {
-        val result = pendingOps.reconcileWithItems(serverItems)
-        if (result.ambiguousItemIds.isNotEmpty()) {
-            local.update {
-                it.copy(
-                    actionMessage = "Статус позиции изменился иначе, чем ожидала незавершённая операция. " +
-                        "Pending сохранён, новую операцию не создаём. Требуется проверка: " +
-                        result.ambiguousItemIds.joinToString(),
-                )
             }
         }
     }
@@ -342,40 +294,58 @@ class KitchenBoardViewModel @Inject constructor(
         }
     }
 
-    private fun toUi(item: KitchenItem, inFlight: Set<String>): KitchenItemUi {
-        val pending = pendingOps.get(item.id)
-        val actions = visibleActions(item, pending)
-        val hint = when {
-            pending?.idempotencyConflict == true ->
-                "Конфликт идемпотентности — действия заблокированы"
-            pending?.unknownResult == true ->
-                "Результат предыдущего запроса неизвестен — доступен только повтор ${pending.targetStatus}"
-            pending != null ->
-                "Операция ${pending.targetStatus} в процессе"
-            else -> null
+    private fun toUi(
+        item: KitchenItem,
+        inFlight: Set<String>,
+        pendingMap: Map<String, PendingKitchenStatusOp>,
+        syncMap: Map<String, KitchenSyncUiKind>,
+        desiredMap: Map<String, KitchenItemStatus?>,
+    ): KitchenItemUi {
+        val pending = pendingMap[item.id]
+        val syncKind = syncMap[item.id] ?: KitchenSyncUiKind.Synced
+        val desired = desiredMap[item.id]
+        val effectiveForActions = desired ?: item.status
+        val actions = visibleActions(effectiveForActions, pending)
+        val hint = when (syncKind) {
+            KitchenSyncUiKind.Conflict ->
+                "Конфликт синхронизации — действия заблокированы до разбора"
+            KitchenSyncUiKind.UnknownResult ->
+                "Результат предыдущего запроса неизвестен — доступен только повтор ${pending?.targetStatus}"
+            KitchenSyncUiKind.AwaitingSend ->
+                "Ожидает отправки: ${desired ?: pending?.targetStatus}"
+            KitchenSyncUiKind.Sending ->
+                "Отправляется…"
+            KitchenSyncUiKind.FailedFinal ->
+                "Окончательная ошибка операции"
+            KitchenSyncUiKind.Synced -> null
         }
         return KitchenItemUi(
             item = item,
             waitingLabel = waitingLabel(item.createdAt),
             isUpdating = item.id in inFlight,
-            unknownResult = pending?.unknownResult == true,
-            idempotencyConflict = pending?.idempotencyConflict == true,
-            pendingTarget = pending?.targetStatus,
+            unknownResult = syncKind == KitchenSyncUiKind.UnknownResult,
+            idempotencyConflict = syncKind == KitchenSyncUiKind.Conflict,
+            pendingTarget = pending?.targetStatus ?: desired,
             actions = actions,
             statusHint = hint,
+            syncKind = syncKind,
+            serverStatus = item.status,
+            localDesiredStatus = desired,
         )
     }
 
     private fun visibleActions(
-        item: KitchenItem,
+        effectiveStatus: KitchenItemStatus,
         pending: PendingKitchenStatusOp?,
     ): List<KitchenItemStatus> {
         if (pending?.idempotencyConflict == true) return emptyList()
-        if (pending != null) {
-            // Only the original unfinished action may be retried / continued.
+        if (pending != null &&
+            (pending.unknownResult || pending.idempotencyConflict)
+        ) {
             return listOf(pending.targetStatus)
         }
-        return KitchenStatusTransitions.actionsFor(item.status)
+        // Allow next transition from desired tip (offline chain) or server status.
+        return KitchenStatusTransitions.actionsFor(effectiveStatus)
     }
 
     private fun waitingLabel(createdAt: String): String {

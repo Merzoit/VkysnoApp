@@ -6,6 +6,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import ru.vkysno.app.core.database.KitchenItemDao
 import ru.vkysno.app.core.database.LocalOrderDao
 import ru.vkysno.app.core.database.LocalOrderSyncStatus
 import ru.vkysno.app.core.database.OutboxDao
@@ -15,6 +16,7 @@ import ru.vkysno.app.core.database.OutboxStatus
 import ru.vkysno.app.core.database.SyncStateDao
 import ru.vkysno.app.core.database.SyncStateEntity
 import ru.vkysno.app.core.database.VkysnoDatabase
+import ru.vkysno.app.data.remote.dto.KitchenItemDto
 import ru.vkysno.app.data.remote.dto.OrderDto
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -25,7 +27,7 @@ import javax.inject.Singleton
  * Sole Outbox push engine for this Android process.
  *
  * - Process-wide [mutex] held from claim through HTTP + Room persist.
- * - Outbox + LocalOrder mirrors persist in one Room transaction.
+ * - Outbox + LocalOrder / kitchen_item_cache mirrors persist in one Room transaction.
  * - Cancellation during/after HTTP persists UNKNOWN_RESULT under [NonCancellable].
  */
 @Singleton
@@ -33,8 +35,10 @@ class SyncEngine @Inject constructor(
     private val database: VkysnoDatabase,
     private val outboxDao: OutboxDao,
     private val localOrderDao: LocalOrderDao,
+    private val kitchenItemDao: KitchenItemDao,
     private val syncStateDao: SyncStateDao,
     private val httpSender: OutboxHttpSender,
+    private val kitchenPayloadFactory: KitchenStatusPayloadFactory,
     private val clock: SyncClock,
 ) {
     private val mutex = Mutex()
@@ -94,6 +98,7 @@ class SyncEngine @Inject constructor(
                                     lastError = "CANCELLED",
                                 ),
                                 orderDto = null,
+                                kitchenItemDto = null,
                                 nowEpochMs = tick,
                             )
                         }
@@ -101,11 +106,14 @@ class SyncEngine @Inject constructor(
                         throw e
                     }
 
+                    val effective = refineKitchenDisposition(claimed, attempt.disposition, attempt.kitchenItemDto)
+
                     val persistedDisposition = withContext(NonCancellable) {
                         persistDispositionSafely(
                             claimed = claimed,
-                            disposition = attempt.disposition,
+                            disposition = effective,
                             orderDto = attempt.orderDto,
+                            kitchenItemDto = attempt.kitchenItemDto,
                             nowEpochMs = tick,
                         )
                     }
@@ -139,6 +147,27 @@ class SyncEngine @Inject constructor(
         }
     }
 
+    /**
+     * 2xx alone is not enough: kitchen body must confirm the expected status from frozen payload.
+     */
+    private fun refineKitchenDisposition(
+        claimed: OutboxOperationEntity,
+        disposition: OutboxSendDisposition,
+        kitchenItemDto: KitchenItemDto?,
+    ): OutboxSendDisposition {
+        if (claimed.operationType != OutboxOperationType.KITCHEN_ITEM_STATUS) return disposition
+        if (disposition !is OutboxSendDisposition.Confirmed) return disposition
+        val expected = kitchenPayloadFactory.fromJson(claimed.payload)?.status
+        val actual = kitchenItemDto?.status
+        if (expected == null || actual == null || !expected.equals(actual, ignoreCase = true)) {
+            return OutboxSendDisposition.Conflict(
+                lastError = "KITCHEN_STATUS_MISMATCH: expected=$expected actual=$actual",
+                serverResultJson = disposition.serverResultJson,
+            )
+        }
+        return disposition
+    }
+
     private suspend fun ensureSyncState() {
         if (syncStateDao.get() == null) {
             syncStateDao.upsert(SyncStateEntity())
@@ -146,17 +175,18 @@ class SyncEngine @Inject constructor(
     }
 
     /**
-     * Atomically updates Outbox + LocalOrder mirror.
-     * On missing LocalOrder when a mirror update is required, rolls back and stores UNKNOWN_RESULT.
+     * Atomically updates Outbox + LocalOrder / kitchen_item_cache mirrors.
+     * On missing mirror when required, rolls back and stores UNKNOWN_RESULT.
      */
     private suspend fun persistDispositionSafely(
         claimed: OutboxOperationEntity,
         disposition: OutboxSendDisposition,
         orderDto: OrderDto?,
+        kitchenItemDto: KitchenItemDto?,
         nowEpochMs: Long,
     ): OutboxSendDisposition {
         return try {
-            persistDispositionAtomic(claimed, disposition, orderDto, nowEpochMs)
+            persistDispositionAtomic(claimed, disposition, orderDto, kitchenItemDto, nowEpochMs)
             disposition
         } catch (_: LocalMirrorMissingException) {
             val fallback = OutboxSendDisposition.UnknownResult(
@@ -164,7 +194,6 @@ class SyncEngine @Inject constructor(
                 nextRetryAtEpochMs = SyncBackoff.nextRetryAtEpochMs(nowEpochMs, claimed.retryCount + 1),
                 lastError = "LOCAL_MIRROR_MISSING: entity=${claimed.entityId}",
             )
-            // Outbox still IN_PROGRESS after rollback — clear claim without local mirror.
             persistOutboxOnly(claimed, fallback)
             fallback
         }
@@ -174,6 +203,7 @@ class SyncEngine @Inject constructor(
         claimed: OutboxOperationEntity,
         disposition: OutboxSendDisposition,
         orderDto: OrderDto?,
+        kitchenItemDto: KitchenItemDto?,
         nowEpochMs: Long,
     ) {
         database.withTransaction {
@@ -191,7 +221,28 @@ class SyncEngine @Inject constructor(
                     orderDto = orderDto,
                     nowEpochMs = nowEpochMs,
                 )
-                OutboxOperationType.KITCHEN_ITEM_STATUS -> Unit
+                OutboxOperationType.KITCHEN_ITEM_STATUS -> applyKitchenSideEffects(
+                    claimed = claimed,
+                    disposition = disposition,
+                    kitchenItemDto = kitchenItemDto,
+                    nowEpochMs = nowEpochMs,
+                )
+            }
+            if (claimed.operationType == OutboxOperationType.KITCHEN_ITEM_STATUS &&
+                (disposition is OutboxSendDisposition.Conflict ||
+                    disposition is OutboxSendDisposition.FailedFinal)
+            ) {
+                blockDependentKitchenOps(
+                    parentOperationId = claimed.operationId,
+                    reason = "PARENT_${disposition.toOutboxStatus()}: ${
+                        when (disposition) {
+                            is OutboxSendDisposition.Conflict -> disposition.lastError
+                            is OutboxSendDisposition.FailedFinal -> disposition.lastError
+                            else -> "blocked"
+                        }
+                    }",
+                    nowEpochMs = nowEpochMs,
+                )
             }
         }
     }
@@ -264,7 +315,6 @@ class SyncEngine @Inject constructor(
             is OutboxSendDisposition.Confirmed -> {
                 val dto = orderDto
                     ?: throw LocalMirrorMissingException("missing OrderDto for create confirm")
-                // Create success must not imply payment.
                 val rows = localOrderDao.updateServerAck(
                     orderUuid = claimed.entityId,
                     serverNumber = dto.number,
@@ -311,6 +361,101 @@ class SyncEngine @Inject constructor(
             updatedAtEpochMs = nowEpochMs,
         )
         if (rows != 1) throw LocalMirrorMissingException(claimed.entityId)
+    }
+
+    private suspend fun applyKitchenSideEffects(
+        claimed: OutboxOperationEntity,
+        disposition: OutboxSendDisposition,
+        kitchenItemDto: KitchenItemDto?,
+        nowEpochMs: Long,
+    ) {
+        when (disposition) {
+            is OutboxSendDisposition.Confirmed -> {
+                val dto = kitchenItemDto
+                    ?: throw LocalMirrorMissingException("missing KitchenItemDto for status confirm")
+                val cached = kitchenItemDao.getById(claimed.entityId)
+                    ?: throw LocalMirrorMissingException(claimed.entityId)
+                // Recompute desired tip from remaining unfinished ops after this confirm.
+                val remainingDesired = outboxDao.getByEntityId(claimed.entityId)
+                    .filter {
+                        it.operationType == OutboxOperationType.KITCHEN_ITEM_STATUS &&
+                            it.operationId != claimed.operationId &&
+                            it.status != OutboxStatus.CONFIRMED &&
+                            it.status != OutboxStatus.FAILED_FINAL
+                    }
+                    .maxByOrNull { it.createdAtEpochMs }
+                    ?.let { kitchenPayloadFactory.fromJson(it.payload)?.status }
+                val rows = kitchenItemDao.updateStatuses(
+                    itemId = claimed.entityId,
+                    serverStatus = dto.status.uppercase(),
+                    localDesiredStatus = remainingDesired,
+                    updatedAtEpochMs = nowEpochMs,
+                )
+                if (rows != 1) throw LocalMirrorMissingException(claimed.entityId)
+                // Keep product fields fresh from server ack.
+                kitchenItemDao.upsert(
+                    cached.copy(
+                        serverStatus = dto.status.uppercase(),
+                        localDesiredStatus = remainingDesired,
+                        productName = dto.productName,
+                        quantity = dto.quantity,
+                        comment = dto.comment,
+                        orderNumber = dto.orderNumber,
+                        updatedAtEpochMs = nowEpochMs,
+                        cachedAtEpochMs = nowEpochMs,
+                    ),
+                )
+            }
+            is OutboxSendDisposition.Conflict,
+            is OutboxSendDisposition.FailedFinal,
+            -> {
+                // Keep localDesired for conflict UI; do not invent a new status.
+                val cached = kitchenItemDao.getById(claimed.entityId)
+                    ?: throw LocalMirrorMissingException(claimed.entityId)
+                kitchenItemDao.update(
+                    cached.copy(updatedAtEpochMs = nowEpochMs),
+                )
+            }
+            else -> Unit
+        }
+    }
+
+    /**
+     * Parent kitchen CONFLICT / FAILED_FINAL blocks dependents — never send blindly.
+     */
+    private suspend fun blockDependentKitchenOps(
+        parentOperationId: String,
+        reason: String,
+        nowEpochMs: Long,
+    ) {
+        val queue = ArrayDeque(outboxDao.getDependents(parentOperationId))
+        while (queue.isNotEmpty()) {
+            val dep = queue.removeFirst()
+            if (dep.operationType != OutboxOperationType.KITCHEN_ITEM_STATUS) continue
+            if (dep.status == OutboxStatus.CONFIRMED ||
+                dep.status == OutboxStatus.CONFLICT ||
+                dep.status == OutboxStatus.FAILED_FINAL
+            ) {
+                continue
+            }
+            outboxDao.updateState(
+                operationId = dep.operationId,
+                status = OutboxStatus.CONFLICT,
+                retryCount = dep.retryCount,
+                nextRetryAtEpochMs = null,
+                lastError = reason,
+                serverResult = null,
+                claimedAtEpochMs = null,
+                claimedBy = null,
+                leaseUntilEpochMs = null,
+            )
+            queue.addAll(outboxDao.getDependents(dep.operationId))
+        }
+        // Touch cache timestamp for UI observers.
+        val parent = outboxDao.getById(parentOperationId) ?: return
+        kitchenItemDao.getById(parent.entityId)?.let {
+            kitchenItemDao.update(it.copy(updatedAtEpochMs = nowEpochMs))
+        }
     }
 
     private fun SyncResult.accumulate(disposition: OutboxSendDisposition): SyncResult =

@@ -616,7 +616,7 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 | **6.3** | SyncEngine: outbox push (mutex, claim, recovery, backoff) | **Сделано** (см. §15) |
 | **6.4** | Operator write-local create + enqueue Outbox; conflict UI | **Сделано** (см. §16) |
 | **6.5** | Durable payment outbox after synced create; audit-preserving confirm | **Сделано** (см. §17) |
-| **6.6** | Durable kitchen pending/outbox; migrate KitchenPendingOps → Room | Далее |
+| **6.6** | Durable kitchen pending/outbox; migrate KitchenPendingOps → Room | **Сделано** (см. §18) |
 | **6.7** | WorkManager SyncWorker; connectivity/boot triggers | Далее |
 | **6.8** | (Backend, отдельный этап) sync push/pull/ack + server_events при необходимости | Далее |
 
@@ -694,8 +694,41 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 
 ### Вне этапа 6.5
 - WorkManager / connectivity auto-flush (6.7).
-- Kitchen Outbox (6.6).
+- Kitchen Outbox (этап 6.6).
 - Новые REST endpoints не добавлялись.
+
+---
+
+## 18. Durable Kitchen Outbox (этап 6.6)
+
+**Тип операции:** существующий `OutboxOperationType.KITCHEN_ITEM_STATUS`  
+(в ТЗ мог называться `KITCHEN_STATUS_UPDATE` — в коде **не** вводился второй enum; Room хранит `KITCHEN_ITEM_STATUS`).
+
+**Код:** `KitchenUpdateItemStatusUseCase` / `Impl`, `KitchenStatusPayloadFactory`, `kitchen_item_cache` (Room v3), `KitchenOutboxState`.  
+**UI:** `KitchenBoardViewModel.changeStatus()` → UseCase → Room + Outbox → `SyncEngine.flush()` (не прямой `KitchenRepository.updateStatus`).
+
+### Поток
+1. Позиция должна быть в `kitchen_item_cache` (заполняется REST `loadBoard` / `getItem`).
+2. Допустимость перехода: от `localDesiredStatus ?: serverStatus`.
+3. Payload = точный JSON `KitchenStatusUpdateRequestDto` (`status`, `operation_id`); hash SHA-256 один раз.
+4. Одна транзакция: Outbox `PENDING` + `localDesiredStatus = target`.
+5. Цепочка offline: `NEW→PREPARING` затем `PREPARING→READY` → две операции, вторая с `dependsOnOperationId`.
+6. SyncEngine не шлёт зависимую, пока parent ≠ `CONFIRMED`.
+7. Parent `CONFLICT` / `FAILED_FINAL` → dependents → `CONFLICT` (без HTTP).
+8. 2xx без совпадения `payload.status` и body.status → `CONFLICT` (`KITCHEN_STATUS_MISMATCH`).
+9. Колонки доски фильтруют по **serverStatus**; desired / sync badge отдельно.
+
+### Recovery
+- Outbox + cache переживают reboot; `KitchenOutboxState` восстанавливает pending UI без новых UUID.
+- Stale `IN_PROGRESS` → существующий lease recovery SyncEngine.
+- REST/WS refresh **сохраняет** `localDesiredStatus`, пока есть unfinished kitchen outbox.
+
+### Backend
+- REST контракты не менялись; идемпотентность `KitchenStatusIdempotencyReceipt` уже достаточна.
+
+### Вне этапа 6.6
+- WorkManager / ConnectivityManager auto-flush (6.7).
+- Параллельная отправка независимых ops в одном процессе.
 
 ---
 
