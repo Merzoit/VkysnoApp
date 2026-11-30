@@ -24,6 +24,8 @@ fun DeviceStatusScreen(
     onOpenSettings: () -> Unit,
     onOpenOperator: () -> Unit,
     onOperatorDenied: () -> Unit,
+    onOpenKitchen: () -> Unit,
+    onKitchenDenied: () -> Unit,
     viewModel: DeviceStatusViewModel = hiltViewModel(),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -88,6 +90,23 @@ fun DeviceStatusScreen(
         if (!state.canOpenOperator) {
             Text(
                 text = state.operatorDenialMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+            )
+        }
+
+        Button(
+            onClick = {
+                if (state.canOpenKitchen) onOpenKitchen() else onKitchenDenied()
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Кухонный интерфейс")
+        }
+
+        if (!state.canOpenKitchen) {
+            Text(
+                text = state.kitchenDenialMessage,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
             )

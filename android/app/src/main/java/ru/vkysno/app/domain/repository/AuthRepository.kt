@@ -12,5 +12,6 @@ interface AuthRepository {
     val isLoggedIn: Flow<Boolean>
 
     suspend fun login(username: String, password: String): Result<UserSession>
+    suspend fun loginKitchen(username: String, password: String): Result<UserSession>
     suspend fun logout()
 }

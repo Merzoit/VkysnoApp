@@ -9,6 +9,7 @@ import ru.vkysno.app.data.remote.NetworkErrorMapper
 import ru.vkysno.app.data.remote.VkysnoApi
 import ru.vkysno.app.data.remote.dto.LoginRequestDto
 import ru.vkysno.app.domain.model.AppError
+import ru.vkysno.app.domain.kitchen.KitchenAccess
 import ru.vkysno.app.domain.operator.OperatorAccess
 import ru.vkysno.app.domain.repository.AuthRepository
 import ru.vkysno.app.domain.repository.Result
@@ -39,6 +40,29 @@ class AuthRepositoryImpl @Inject constructor(
     override val isLoggedIn: Flow<Boolean> = userTokenStore.hasAccessToken
 
     override suspend fun login(username: String, password: String): Result<UserSession> {
+        return loginInternal(
+            username = username,
+            password = password,
+            roleAllowed = OperatorAccess::canUseOperatorApi,
+            denied = AppError.OperatorAccessDenied,
+        )
+    }
+
+    override suspend fun loginKitchen(username: String, password: String): Result<UserSession> {
+        return loginInternal(
+            username = username,
+            password = password,
+            roleAllowed = KitchenAccess::canUseKitchenApi,
+            denied = AppError.KitchenAccessDenied,
+        )
+    }
+
+    private suspend fun loginInternal(
+        username: String,
+        password: String,
+        roleAllowed: (String?) -> Boolean,
+        denied: AppError,
+    ): Result<UserSession> {
         return try {
             val response = api.login(LoginRequestDto(username = username.trim(), password = password))
             if (!response.isSuccessful) {
@@ -49,8 +73,8 @@ class AuthRepositoryImpl @Inject constructor(
             }
             val body = response.body()
                 ?: return Result.Failure(AppError.Unknown("Пустой ответ login"))
-            if (!OperatorAccess.canUseOperatorApi(body.user.role)) {
-                return Result.Failure(AppError.OperatorAccessDenied)
+            if (!roleAllowed(body.user.role)) {
+                return Result.Failure(denied)
             }
             userTokenStore.saveAccessToken(body.access)
             preferences.setUserSession(role = body.user.role, username = body.user.username)

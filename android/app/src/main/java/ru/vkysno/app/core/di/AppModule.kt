@@ -25,10 +25,12 @@ import ru.vkysno.app.core.work.HeartbeatCoordinator
 import ru.vkysno.app.data.remote.VkysnoApi
 import ru.vkysno.app.data.repository.AuthRepositoryImpl
 import ru.vkysno.app.data.repository.DeviceRepositoryImpl
+import ru.vkysno.app.data.repository.KitchenRepositoryImpl
 import ru.vkysno.app.data.repository.MenuRepositoryImpl
 import ru.vkysno.app.data.repository.OrderRepositoryImpl
 import ru.vkysno.app.domain.repository.AuthRepository
 import ru.vkysno.app.domain.repository.DeviceRepository
+import ru.vkysno.app.domain.repository.KitchenRepository
 import ru.vkysno.app.domain.repository.MenuRepository
 import ru.vkysno.app.domain.repository.OrderRepository
 import java.util.concurrent.TimeUnit
@@ -124,4 +126,8 @@ abstract class RepositoryModule {
     @Binds
     @Singleton
     abstract fun bindAuthRepository(impl: AuthRepositoryImpl): AuthRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindKitchenRepository(impl: KitchenRepositoryImpl): KitchenRepository
 }

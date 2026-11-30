@@ -16,6 +16,7 @@ sealed class AppError {
     data class Validation(val message: String, val code: String? = null) : AppError()
     data object LoginFailed : AppError()
     data object OperatorAccessDenied : AppError()
+    data object KitchenAccessDenied : AppError()
     data class Server(val httpCode: Int, val message: String) : AppError()
     data class Unknown(val message: String) : AppError()
 
@@ -38,6 +39,7 @@ sealed class AppError {
         is Validation -> message
         LoginFailed -> "Неверный логин или пароль"
         OperatorAccessDenied -> "Недостаточно прав для операторских операций"
+        KitchenAccessDenied -> "Недостаточно прав для кухонных операций (нужна роль KITCHEN)"
         is Server -> message
         is Unknown -> message
     }

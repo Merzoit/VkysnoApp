@@ -5,10 +5,14 @@ import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.POST
 import retrofit2.http.Path
+import retrofit2.http.Query
 import ru.vkysno.app.data.remote.dto.ConfirmPaymentRequestDto
 import ru.vkysno.app.data.remote.dto.CreateOrderRequestDto
 import ru.vkysno.app.data.remote.dto.HeartbeatRequestDto
 import ru.vkysno.app.data.remote.dto.HealthResponseDto
+import ru.vkysno.app.data.remote.dto.KitchenItemDto
+import ru.vkysno.app.data.remote.dto.KitchenOrdersResponseDto
+import ru.vkysno.app.data.remote.dto.KitchenStatusUpdateRequestDto
 import ru.vkysno.app.data.remote.dto.LoginRequestDto
 import ru.vkysno.app.data.remote.dto.LoginResponseDto
 import ru.vkysno.app.data.remote.dto.MenuSnapshotResponseDto
@@ -43,4 +47,20 @@ interface VkysnoApi {
         @Path("orderId") orderId: String,
         @Body body: ConfirmPaymentRequestDto,
     ): Response<OrderDto>
+
+    @GET("api/v1/kitchen/orders/")
+    suspend fun kitchenOrders(
+        @Query("status") status: String? = null,
+    ): Response<KitchenOrdersResponseDto>
+
+    @GET("api/v1/kitchen/items/{itemId}/")
+    suspend fun kitchenItem(
+        @Path("itemId") itemId: String,
+    ): Response<KitchenItemDto>
+
+    @POST("api/v1/kitchen/items/{itemId}/status/")
+    suspend fun updateKitchenItemStatus(
+        @Path("itemId") itemId: String,
+        @Body body: KitchenStatusUpdateRequestDto,
+    ): Response<KitchenItemDto>
 }

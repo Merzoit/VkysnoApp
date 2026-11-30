@@ -12,4 +12,7 @@ object Routes {
     const val OPERATOR_PAYMENT = "operator_payment"
     const val OPERATOR_RESULT = "operator_result"
     const val OPERATOR_DENIED = "operator_denied"
+    const val KITCHEN_LOGIN = "kitchen_login"
+    const val KITCHEN_BOARD = "kitchen_board"
+    const val KITCHEN_DENIED = "kitchen_denied"
 }

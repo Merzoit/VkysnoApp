@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import ru.vkysno.app.core.work.HeartbeatCoordinator
 import ru.vkysno.app.domain.model.AppError
 import ru.vkysno.app.domain.model.RegisteredDevice
+import ru.vkysno.app.domain.kitchen.KitchenAccess
 import ru.vkysno.app.domain.operator.OperatorAccess
 import ru.vkysno.app.domain.repository.DeviceRepository
 import ru.vkysno.app.domain.repository.Result
@@ -28,6 +29,8 @@ data class DeviceStatusUiState(
     val authRevoked: Boolean = false,
     val canOpenOperator: Boolean = false,
     val operatorDenialMessage: String = "",
+    val canOpenKitchen: Boolean = false,
+    val kitchenDenialMessage: String = "",
 )
 
 @HiltViewModel
@@ -61,6 +64,8 @@ class DeviceStatusViewModel @Inject constructor(
             authRevoked = revoked,
             canOpenOperator = OperatorAccess.canOpenOperatorUi(device),
             operatorDenialMessage = OperatorAccess.denialMessage(device),
+            canOpenKitchen = KitchenAccess.canOpenKitchenUi(device),
+            kitchenDenialMessage = KitchenAccess.denialMessage(device),
         )
     }.stateIn(
         scope = viewModelScope,

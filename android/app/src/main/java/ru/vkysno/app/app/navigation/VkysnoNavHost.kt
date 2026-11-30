@@ -23,6 +23,8 @@ import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import ru.vkysno.app.feature.device.DeviceStatusScreen
+import ru.vkysno.app.feature.kitchen.board.KitchenBoardScreen
+import ru.vkysno.app.feature.kitchen.login.KitchenLoginScreen
 import ru.vkysno.app.feature.operator.cart.CartScreen
 import ru.vkysno.app.feature.operator.login.OperatorLoginScreen
 import ru.vkysno.app.feature.operator.menu.MenuScreen
@@ -130,6 +132,12 @@ fun VkysnoNavHost(
                 onOperatorDenied = {
                     navController.navigate(Routes.OPERATOR_DENIED)
                 },
+                onOpenKitchen = {
+                    navController.navigate(Routes.KITCHEN_LOGIN)
+                },
+                onKitchenDenied = {
+                    navController.navigate(Routes.KITCHEN_DENIED)
+                },
             )
         }
         composable(Routes.SETTINGS) {
@@ -204,6 +212,46 @@ fun VkysnoNavHost(
                 onBackToMenu = {
                     navController.navigate(Routes.OPERATOR_MENU) {
                         popUpTo(Routes.OPERATOR_MENU) { inclusive = true }
+                    }
+                },
+            )
+        }
+        composable(Routes.KITCHEN_DENIED) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    "Кухонный интерфейс недоступен",
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                Text(
+                    "Нужно устройство с ролью KITCHEN и назначенной станцией HOT, COLD или GRILL. " +
+                        "OPERATOR и ADMIN в кухонный интерфейс не допускаются.",
+                )
+                TextButton(onClick = { navController.popBackStack() }) {
+                    Text("Назад")
+                }
+            }
+        }
+        composable(Routes.KITCHEN_LOGIN) {
+            KitchenLoginScreen(
+                onLoggedIn = {
+                    navController.navigate(Routes.KITCHEN_BOARD) {
+                        popUpTo(Routes.KITCHEN_LOGIN) { inclusive = true }
+                    }
+                },
+                onBack = { navController.popBackStack() },
+            )
+        }
+        composable(Routes.KITCHEN_BOARD) {
+            KitchenBoardScreen(
+                onBack = {
+                    navController.navigate(Routes.DEVICE_STATUS) {
+                        popUpTo(Routes.DEVICE_STATUS) { inclusive = false }
+                        launchSingleTop = true
                     }
                 },
             )
