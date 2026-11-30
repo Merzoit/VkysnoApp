@@ -20,6 +20,8 @@ import ru.vkysno.app.core.database.OutboxDao
 import ru.vkysno.app.core.database.RegisteredDeviceDao
 import ru.vkysno.app.core.database.SyncStateDao
 import ru.vkysno.app.core.database.VkysnoDatabase
+import ru.vkysno.app.core.sync.SyncClock
+import ru.vkysno.app.core.sync.SystemSyncClock
 import ru.vkysno.app.core.network.AuthInterceptor
 import ru.vkysno.app.core.network.DynamicBaseUrlInterceptor
 import ru.vkysno.app.core.network.JwtAuthInterceptor
@@ -124,6 +126,10 @@ object DatabaseModule {
     @Provides
     @Singleton
     fun provideSyncStateDao(db: VkysnoDatabase): SyncStateDao = db.syncStateDao()
+
+    @Provides
+    @Singleton
+    fun provideSyncClock(): SyncClock = SystemSyncClock
 }
 
 @Module

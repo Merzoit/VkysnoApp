@@ -610,17 +610,40 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 
 ## 11. План последующих этапов реализации
 
-| Этап | Содержание |
-|------|------------|
-| **6.2** | Room schema: menu cache, local_order/items, outbox, sync_state; migrations; DAO |
-| **6.3** | Operator: write-local create; SyncEngine push ORDER_CREATE; conflict UI |
-| **6.4** | Durable payment outbox after synced create; audit-preserving confirm |
-| **6.5** | Durable kitchen pending/outbox; migrate KitchenPendingOps → Room |
-| **6.6** | WorkManager SyncWorker; boot recovery UNKNOWN→retry/reconcile |
-| **6.7** | (Backend, отдельный этап) sync push/pull/ack + server_events если потребуется масштабирование |
-| **6.8** | Tests: crash mid-flight, price conflict, no duplicate orders, kitchen race |
+| Этап | Содержание | Статус |
+|------|------------|--------|
+| **6.2** | Room schema: menu cache, local_order/items, outbox, sync_state; migrations; DAO | **Сделано** |
+| **6.3** | SyncEngine: outbox push (mutex, claim, recovery, backoff) | **Сделано** (см. §15) |
+| **6.4** | Operator write-local create + enqueue Outbox; conflict UI | Далее |
+| **6.5** | Durable payment outbox after synced create; audit-preserving confirm | Далее |
+| **6.6** | Durable kitchen pending/outbox; migrate KitchenPendingOps → Room | Далее |
+| **6.7** | WorkManager SyncWorker; connectivity/boot triggers | Далее |
+| **6.8** | (Backend, отдельный этап) sync push/pull/ack + server_events при необходимости | Далее |
 
-**Не начинать** реализацию в рамках 6.1.
+---
+
+## 15. Реализация SyncEngine (этап 6.3)
+
+**Код:** `ru.vkysno.app.core.sync.SyncEngine` (+ `OutboxHttpSender`, `OutboxErrorClassifier`, `SyncBackoff`).  
+**DI:** Hilt `@Singleton`; `SyncClock` → `SystemSyncClock` в `DatabaseModule`.  
+**Вызов:** пока только явный `syncEngine.flush()` (UI/WorkManager/enqueue — следующие этапы).
+
+### Что сделано
+- Process-wide `Mutex`; hold от claim до HTTP + Room persist.
+- Последовательная отправка всех ops в одном процессе.
+- Atomic `OutboxDao.tryClaim()`; payload / operationId / payloadHash immutable.
+- Recovery stale `IN_PROGRESS` (lease expired) один раз на процесс под mutex → `UNKNOWN_RESULT`.
+- Push через существующий `VkysnoApi` (create / confirm-payment / kitchen status).
+- Классификация: 2xx→CONFIRMED; timeout/network→UNKNOWN_RESULT; 5xx/429→RETRY_WAIT; 401/403→stop flush + RETRY_WAIT; PRICE/MENU/IDEMPOTENCY→CONFLICT; kitchen ORDER_STATE_ERROR→CONFLICT.
+- Backoff: 2s×2^(n-1), cap 5 мин; `Retry-After` для 429.
+- Lease = 60s (≥ OkHttp 10+15s timeouts).
+
+### Что ещё не сделано
+- WorkManager / connectivity / boot auto-flush.
+- Enqueue из OperatorSession / KitchenPendingOps.
+- UI offline create / conflict screens.
+- Menu/kitchen pull в SyncEngine.
+- `kitchen_item_cache`.
 
 ---
 

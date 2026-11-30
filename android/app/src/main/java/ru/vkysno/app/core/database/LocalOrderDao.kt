@@ -74,6 +74,24 @@ abstract class LocalOrderDao {
         updatedAtEpochMs: Long,
     ): Int
 
+    @Query(
+        """
+        UPDATE local_order
+        SET paymentStatus = :paymentStatus,
+            serverNumber = CASE WHEN :serverNumber IS NULL THEN serverNumber ELSE :serverNumber END,
+            serverTotalKopecks = CASE WHEN :serverTotalKopecks IS NULL THEN serverTotalKopecks ELSE :serverTotalKopecks END,
+            updatedAtEpochMs = :updatedAtEpochMs
+        WHERE orderUuid = :orderUuid
+        """,
+    )
+    abstract suspend fun updatePaymentMirror(
+        orderUuid: String,
+        paymentStatus: String,
+        serverNumber: Long?,
+        serverTotalKopecks: Long?,
+        updatedAtEpochMs: Long,
+    ): Int
+
     @Transaction
     open suspend fun insertOrderWithItems(
         order: LocalOrderEntity,

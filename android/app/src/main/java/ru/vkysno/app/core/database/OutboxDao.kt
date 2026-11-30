@@ -134,4 +134,37 @@ abstract class OutboxDao {
         claimedBy: String?,
         leaseUntilEpochMs: Long?,
     ): Int
+
+    @Query(
+        """
+        SELECT * FROM outbox_operation
+        WHERE status = 'IN_PROGRESS'
+          AND leaseUntilEpochMs IS NOT NULL
+          AND leaseUntilEpochMs < :nowEpochMs
+        ORDER BY createdAtEpochMs ASC
+        """,
+    )
+    abstract suspend fun getStaleInProgress(nowEpochMs: Long): List<OutboxOperationEntity>
+
+    /**
+     * Cold-start / lease recovery. Does not touch operationId, payload, or payloadHash.
+     * Must only run under SyncEngine process-wide mutex.
+     */
+    @Query(
+        """
+        UPDATE outbox_operation
+        SET status = 'UNKNOWN_RESULT',
+            claimedAtEpochMs = NULL,
+            claimedBy = NULL,
+            leaseUntilEpochMs = NULL,
+            lastError = :lastError
+        WHERE status = 'IN_PROGRESS'
+          AND leaseUntilEpochMs IS NOT NULL
+          AND leaseUntilEpochMs < :nowEpochMs
+        """,
+    )
+    abstract suspend fun recoverStaleInProgress(
+        nowEpochMs: Long,
+        lastError: String = "lease_expired_recovery",
+    ): Int
 }
