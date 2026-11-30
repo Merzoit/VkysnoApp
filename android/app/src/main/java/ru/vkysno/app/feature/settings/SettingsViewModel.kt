@@ -112,14 +112,26 @@ class SettingsViewModel @Inject constructor(
     fun clearRegistration() {
         viewModelScope.launch {
             heartbeatCoordinator.cancel()
-            deviceRepository.clearRegistration()
-            local.update {
-                it.copy(
-                    registrationCleared = true,
-                    message = "Регистрация сброшена. Теперь можно изменить адрес сервера.",
-                    isError = false,
-                    addressOverride = null,
-                )
+            when (val result = deviceRepository.clearRegistration()) {
+                is Result.Success -> {
+                    local.update {
+                        it.copy(
+                            registrationCleared = true,
+                            message = "Регистрация сброшена. Теперь можно изменить адрес сервера.",
+                            isError = false,
+                            addressOverride = null,
+                        )
+                    }
+                }
+                is Result.Failure -> {
+                    local.update {
+                        it.copy(
+                            registrationCleared = false,
+                            message = result.error.toUserMessage(),
+                            isError = true,
+                        )
+                    }
+                }
             }
         }
     }

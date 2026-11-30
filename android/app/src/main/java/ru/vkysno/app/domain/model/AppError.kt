@@ -10,6 +10,7 @@ sealed class AppError {
     data object DeviceAlreadyRegistered : AppError()
     data object TokenPersistFailed : AppError()
     data object ServerUrlChangeRequiresReset : AppError()
+    data class RegistrationClearFailed(val details: String) : AppError()
     data class InsecureServerUrl(val message: String) : AppError()
     data class Server(val httpCode: Int, val message: String) : AppError()
     data class Unknown(val message: String) : AppError()
@@ -26,6 +27,8 @@ sealed class AppError {
             "Не удалось сохранить данные регистрации. Сервер мог использовать код — запросите новый код pairing"
         ServerUrlChangeRequiresReset ->
             "Смена адреса сервера при активной регистрации запрещена. Сначала сбросьте регистрацию"
+        is RegistrationClearFailed ->
+            "Сброс регистрации выполнен не полностью. Повторите попытку. ($details)"
         is InsecureServerUrl -> message
         is Server -> message
         is Unknown -> message

@@ -22,7 +22,8 @@ interface DeviceRepository {
     suspend fun checkHealth(): Result<HealthStatus>
     suspend fun pairDevice(code: String, deviceName: String): Result<RegisteredDevice>
     suspend fun sendHeartbeat(): Result<Unit>
-    suspend fun clearRegistration()
+    /** Clears Room, Device Token/Keystore and registration prefs independently; keeps server URL. */
+    suspend fun clearRegistration(): Result<Unit>
     suspend fun getOrCreateDeviceUuid(): String
     /** Removes inconsistent local state (token without snapshot or vice versa). */
     suspend fun reconcileLocalRegistration()

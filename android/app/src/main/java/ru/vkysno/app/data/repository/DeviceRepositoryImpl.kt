@@ -159,10 +159,25 @@ class DeviceRepositoryImpl @Inject constructor(
         }
     }
 
-    override suspend fun clearRegistration() {
-        deviceDao.clear()
-        tokenStore.clear()
-        preferences.clearRegistrationData()
+    override suspend fun clearRegistration(): Result<Unit> {
+        val failures = mutableListOf<String>()
+
+        runCatching { deviceDao.clear() }
+            .onFailure { failures += "room: ${it.javaClass.simpleName}" }
+
+        runCatching { tokenStore.clear() }
+            .onFailure { failures += "token: ${it.javaClass.simpleName}" }
+
+        runCatching { preferences.clearRegistrationData() }
+            .onFailure { failures += "prefs: ${it.javaClass.simpleName}" }
+
+        return if (failures.isEmpty()) {
+            Result.Success(Unit)
+        } else {
+            Result.Failure(
+                AppError.RegistrationClearFailed(failures.joinToString("; ")),
+            )
+        }
     }
 
     override suspend fun reconcileLocalRegistration() {
@@ -170,9 +185,10 @@ class DeviceRepositoryImpl @Inject constructor(
         val device = deviceDao.get()
         if (hasToken xor (device != null)) {
             // Incomplete pairing leftovers — wipe secrets and snapshot, keep server URL.
-            runCatching { tokenStore.clear() }
-            runCatching { deviceDao.clear() }
-            preferences.clearRegistrationData()
+            val clearResult = clearRegistration()
+            if (clearResult is Result.Failure) {
+                throw IllegalStateException(clearResult.error.toUserMessage())
+            }
         }
     }
 

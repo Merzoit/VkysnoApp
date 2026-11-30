@@ -31,6 +31,14 @@ class ServerUrlValidatorTest {
     }
 
     @Test
+    fun `rejects unspecified ipv4 and ipv6 over http`() {
+        assertFalse(ServerUrlValidator.validateAndNormalize("http://0.0.0.0:8000").isValid)
+        assertFalse(ServerUrlValidator.validateAndNormalize("http://[::]:8000").isValid)
+        assertNotNull(ServerUrlValidator.denyReasonForRequestUrl("http://0.0.0.0:8000/".toHttpUrl()))
+        assertNotNull(ServerUrlValidator.denyReasonForRequestUrl("http://[::]:8000/".toHttpUrl()))
+    }
+
+    @Test
     fun `allows ipv6 ula and link-local http`() {
         assertTrue(ServerUrlValidator.validateAndNormalize("http://[fc00::1]:8000").isValid)
         assertTrue(ServerUrlValidator.validateAndNormalize("http://[fd12:3456:789a::1]:8000").isValid)

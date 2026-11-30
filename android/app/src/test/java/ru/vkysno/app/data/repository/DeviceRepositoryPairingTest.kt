@@ -179,4 +179,50 @@ class DeviceRepositoryPairingTest {
         stubCommonFlows(pairedDevice = null, hasToken = true)
         assertEquals(false, repository().isPaired.first())
     }
+
+    @Test
+    fun `clearRegistration continues after room failure and reports error`() = runTest {
+        stubCommonFlows()
+        coEvery { dao.clear() } throws RuntimeException("room down")
+
+        val result = repository().clearRegistration()
+        assertTrue(result is Result.Failure)
+        assertTrue((result as Result.Failure).error is AppError.RegistrationClearFailed)
+        coVerify(exactly = 1) { tokenStore.clear() }
+        coVerify(exactly = 1) { preferences.clearRegistrationData() }
+    }
+
+    @Test
+    fun `clearRegistration continues after token failure and reports error`() = runTest {
+        stubCommonFlows()
+        coEvery { tokenStore.clear() } throws RuntimeException("keystore down")
+
+        val result = repository().clearRegistration()
+        assertTrue(result is Result.Failure)
+        assertTrue((result as Result.Failure).error is AppError.RegistrationClearFailed)
+        coVerify(exactly = 1) { dao.clear() }
+        coVerify(exactly = 1) { preferences.clearRegistrationData() }
+    }
+
+    @Test
+    fun `clearRegistration continues after prefs failure and reports error`() = runTest {
+        stubCommonFlows()
+        coEvery { preferences.clearRegistrationData() } throws RuntimeException("prefs down")
+
+        val result = repository().clearRegistration()
+        assertTrue(result is Result.Failure)
+        assertTrue((result as Result.Failure).error is AppError.RegistrationClearFailed)
+        coVerify(exactly = 1) { dao.clear() }
+        coVerify(exactly = 1) { tokenStore.clear() }
+    }
+
+    @Test
+    fun `clearRegistration succeeds when all stages succeed`() = runTest {
+        stubCommonFlows()
+        val result = repository().clearRegistration()
+        assertTrue(result is Result.Success)
+        coVerify(exactly = 1) { dao.clear() }
+        coVerify(exactly = 1) { tokenStore.clear() }
+        coVerify(exactly = 1) { preferences.clearRegistrationData() }
+    }
 }

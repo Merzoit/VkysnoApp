@@ -156,7 +156,11 @@ object ServerUrlValidator {
     }
 
     fun isPrivateOrLoopback(address: InetAddress): Boolean {
-        if (address.isLoopbackAddress || address.isAnyLocalAddress) return true
+        // Unspecified addresses (0.0.0.0 / ::) must never be treated as LAN-safe.
+        if (address.isAnyLocalAddress || isUnspecifiedAddress(address)) {
+            return false
+        }
+        if (address.isLoopbackAddress) return true
 
         // Unwrap IPv4-mapped IPv6 (::ffff:a.b.c.d) and evaluate the embedded IPv4.
         val ipv4 = unwrapIpv4(address) ?: run {
@@ -171,12 +175,18 @@ object ServerUrlValidator {
         val b0 = bytes[0].toInt() and 0xFF
         val b1 = bytes[1].toInt() and 0xFF
         return when {
+            b0 == 0 -> false // 0.0.0.0/8 unspecified — not LAN
             b0 == 10 -> true // 10.0.0.0/8
             b0 == 172 && b1 in 16..31 -> true // 172.16.0.0/12
             b0 == 192 && b1 == 168 -> true // 192.168.0.0/16
             b0 == 127 -> true // loopback
             else -> false
         }
+    }
+
+    private fun isUnspecifiedAddress(address: InetAddress): Boolean {
+        val bytes = address.address
+        return bytes.isNotEmpty() && bytes.all { it == 0.toByte() }
     }
 
     private fun isUniqueLocalOrLinkLocalIpv6(address: Inet6Address): Boolean {
