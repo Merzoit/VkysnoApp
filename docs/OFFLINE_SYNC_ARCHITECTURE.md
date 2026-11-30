@@ -1,0 +1,491 @@
+# Offline-First Synchronization Architecture (этап 6.1)
+
+**Статус:** design only (код не менялся)  
+**Базовый HEAD:** `df7c883f7c0d83005ddbed4dfee8cd6ffb74b1e1`  
+**Связанные документы:** `PROJECT_SPEC.md`, `docs/SYNC.md`, `docs/API.md`, `docs/ORDER_PROCESSING.md`, `docs/ARCHITECTURE.md`  
+**Важно:** этот документ проектирует целевую архитектуру поверх **фактически реализованного** кода. Где `SYNC.md` / `PROJECT_SPEC` расходятся с кодом, приоритет у кода; расхождения зафиксированы в §12.
+
+---
+
+## 1. Текущее состояние (as-is)
+
+### 1.1. Backend (реализовано)
+
+| Область | Факт |
+|---------|------|
+| Создание заказа | `POST /api/v1/orders/` — `id` + `operation_id` + `create_request_hash`; `source=INTERNAL_OPERATOR` выставляет сервер; цены считает `PricingService`; snapshot mismatch → `PRICE_CONFLICT`; версия меню → `MENU_VERSION_STALE` |
+| Оплата | `POST /api/v1/orders/{id}/confirm-payment/` — отдельный `operation_id` / `payment_request_hash`; `payment_confirmation_source=OPERATOR_MANUAL`; заказ создаётся **UNPAID** |
+| Кухня | `GET/POST .../kitchen/...`; переходы `NEW→PREPARING/CANCELLED`, `PREPARING→READY/CANCELLED`; `KitchenStatusIdempotencyReceipt` |
+| WebSocket | Только кухня: `ws/v1/kitchen/`; notify-only; REST — источник истины |
+| Sync API | **Не реализован.** `apps.sync` — пустой stub; таблиц `sync_operations` / `server_events` нет |
+
+### 1.2. Android (реализовано)
+
+| Область | Факт |
+|---------|------|
+| Room | Только `registered_device` (метаданные pairing). Device Token / JWT — **не** в Room |
+| Operator | `OperatorSession` — in-memory cart + frozen create/payment payloads |
+| Kitchen | `KitchenPendingOps` — in-memory; reconcile только для `unknownResult`; без optimistic update |
+| WorkManager | Только heartbeat |
+| Repos | Menu / Order / Kitchen — network-only |
+
+**Вывод этапа 6.1:** offline-first потребует нового локального слоя и (на следующих этапах) согласованных sync-контрактов. Существующие REST-эндпоинты с per-operation idempotency — фундамент; их нельзя ломать.
+
+---
+
+## 2. Цели и принципы
+
+1. **Write-local-first** для допустимых offline-действий: UI пишет в Room → Outbox → (когда сеть есть) push.
+2. **Server authority** для денег, `payment_status`, `cooking_status`, агрегатов заказа.
+3. **Stable identity:** клиентские UUID (`order.id`, `item.id`, `operation_id`) назначаются **до** первой попытки сети и не меняются при retry.
+4. **Identical retry:** при `UNKNOWN_RESULT` повтор — тот же `operation_id` + тот же payload hash.
+5. **No silent price mutation:** при `PRICE_CONFLICT` / `MENU_VERSION_STALE` заказ остаётся локально pending до решения оператора.
+6. **Payment is never implied by create:** offline create ≠ paid; confirm-payment — отдельная операция с аудитом.
+7. **WebSocket = accelerator only;** REST snapshot / pull — источник истины.
+8. **Не в scope 6.x MVP:** Kiosk, внешняя БД, offline redeem бонусов, P2P между планшетами без сервера, полноценный фоновый sync «всегда».
+
+```mermaid
+flowchart LR
+  UI[Compose UI] --> Repo[Repository]
+  Repo --> Room[(Room SQLite)]
+  Repo --> Outbox[Outbox table]
+  Sync[SyncEngine] --> Outbox
+  Sync --> REST[Existing REST APIs]
+  WS[Kitchen WS] -.->|notify| Sync
+  Sync --> Room
+```
+
+---
+
+## 3. Компоненты (to-be)
+
+```mermaid
+flowchart TB
+  subgraph Android
+    UI[Operator / Kitchen UI]
+    Repo[Domain Repositories]
+    Room[(Room)]
+    Outbox[(outbox_operations)]
+    SyncEng[SyncEngine]
+    WM[WorkManager: SyncWorker + Heartbeat]
+    Net[Retrofit + OkHttp]
+  end
+  subgraph Server
+    REST[DRF endpoints]
+    OPS[OrderProcessingService / PaymentConfirmation / KitchenStatus]
+    PG[(PostgreSQL)]
+    CH[Channels kitchen WS]
+  end
+  UI --> Repo
+  Repo --> Room
+  Repo --> Outbox
+  SyncEng --> Outbox
+  SyncEng --> Net
+  WM --> SyncEng
+  Net --> REST
+  REST --> OPS --> PG
+  CH -.->|kitchen.notify| SyncEng
+```
+
+| Компонент | Ответственность |
+|-----------|-----------------|
+| **Room** | Единственное долговременное UI/state хранилище на устройстве |
+| **Repository** | Единая точка мутаций: пишет Room + Outbox; не вызывает «тихие» API из UI |
+| **SyncEngine** | Единственный отправитель outbox; backoff; reconcile UNKNOWN; pull/catch-up |
+| **WorkManager SyncWorker** | Периодический/триггерный flush при Connectivity + после boot |
+| **Kitchen WS client** | Уже есть: событие → REST refresh / enqueue pull (не мутации) |
+
+---
+
+## 4. Локальное хранение (Room)
+
+### 4.1. Классификация данных
+
+| Класс | Примеры | Источник истины |
+|-------|---------|-----------------|
+| **A. Cached server data** | Меню, категории, продукты, station metadata | Сервер (versioned upsert) |
+| **B. Local drafts** | Корзина / черновик заказа до «Создать» | Клиент (можно отменить локально) |
+| **C. Outbox operations** | ORDER_CREATE, CONFIRM_PAYMENT, ITEM_STATUS | Клиент до ACK; сервер после |
+| **D. Confirmed server mirror** | OrderSummary, KitchenItem после 2xx / idempotent replay | Сервер |
+| **E. Sync metadata** | last_success_at, cursors, pending counts | Клиент |
+
+### 4.2. Предлагаемые сущности (design; миграции — этап 6.2+)
+
+```text
+menu_category_cache
+menu_product_cache
+device_settings_cache          -- mirror RegisteredDevice (+ sync flags)
+local_order                   -- draft / pending / synced mirror
+local_order_item              -- snapshots: name, unit_price_kopecks, station, menu_version, qty
+outbox_operation              -- durable queue (см. §5)
+sync_state                    -- singleton/device row: last_push_at, last_pull_at, flags
+kitchen_item_cache            -- station board mirror (by item UUID)
+kitchen_pending_durable       -- optional mirror of KitchenPendingOps for crash safety
+```
+
+#### 4.2.1. `local_order` (ключевые поля)
+
+| Поле | Назначение |
+|------|------------|
+| `local_id` / `order_uuid` | Клиентский UUID = будущий `orders.id` |
+| `server_number` | Nullable до успешного create |
+| `sync_status` | `DRAFT` / `PENDING_SYNC` / `SYNCED` / `CONFLICT` / `FAILED_FINAL` |
+| `payment_status` | Локальное отражение; authoritative после сервера |
+| `preview_total_kopecks` | Предварительная сумма клиента |
+| `server_total_kopecks` | После ответа сервера |
+| `menu_version` | Order-level snapshot |
+| `client_created_at` | Frozen at first create intent |
+| `create_operation_id` | Frozen UUID |
+| `create_payload_hash` | Для детекта локальной порчи payload |
+
+#### 4.2.2. `local_order_item`
+
+| Поле | Назначение |
+|------|------------|
+| `item_uuid` | Клиентский id позиции |
+| `product_id` | Catalog id |
+| `product_name_snapshot` | Frozen |
+| `unit_price_kopecks` | Frozen (Long, never Float) |
+| `kitchen_station_code` | Frozen |
+| `menu_version` | Product version at draft time |
+| `quantity` | |
+| `comment` | |
+
+#### 4.2.3. Что **не** хранить в Room
+
+- Device Token / JWT plaintext или ciphertext (остаются Secure* + DataStore)
+- «Авторитетные» цены без snapshot (только кэш меню + frozen snapshots заказа)
+
+---
+
+## 5. Outbox
+
+### 5.1. Модель `outbox_operation`
+
+| Поле | Тип / смысл |
+|------|-------------|
+| `operation_id` | UUID, PK логический; immutable |
+| `device_id` | UUID устройства |
+| `operation_type` | enum (ниже) |
+| `entity_id` | order UUID / item UUID |
+| `payload` | JSON (точный REST body) |
+| `payload_hash` | SHA-256 нормализованного payload (как на сервере, где применимо) |
+| `created_at` | client clock |
+| `retry_count` | int |
+| `next_retry_at` | nullable |
+| `status` | lifecycle (ниже) |
+| `last_error` | code + message |
+| `server_result` | JSON cached success body (для offline UI после ACK) |
+| `depends_on_operation_id` | nullable — ordering (payment after create) |
+
+### 5.2. Типы операций (MVP sync)
+
+| Type | REST | Offline enqueue? |
+|------|------|------------------|
+| `ORDER_CREATE` | `POST /api/v1/orders/` | **Да** |
+| `ORDER_CONFIRM_PAYMENT` | `POST .../confirm-payment/` | **Да, только если** заказ уже `SYNCED` (есть серверный id) **и** оператор явно подтвердил оплату |
+| `KITCHEN_ITEM_STATUS` | `POST .../kitchen/items/{id}/status/` | **Условно** (см. §7) |
+| Menu mutate | — | **Нет** (Admin only) |
+| Loyalty redeem | — | **Нет** (запрещено offline) |
+
+### 5.3. Жизненный цикл
+
+```mermaid
+stateDiagram-v2
+  [*] --> PENDING: local commit
+  PENDING --> IN_PROGRESS: SyncEngine claims
+  IN_PROGRESS --> CONFIRMED: HTTP 2xx or idempotent replay
+  IN_PROGRESS --> RETRY_WAIT: Network / Timeout / 5xx
+  IN_PROGRESS --> UNKNOWN_RESULT: ambiguous mid-flight + process death*
+  RETRY_WAIT --> IN_PROGRESS: backoff elapsed
+  UNKNOWN_RESULT --> IN_PROGRESS: identical retry
+  UNKNOWN_RESULT --> CONFIRMED: reconcile sees server applied
+  IN_PROGRESS --> CONFLICT: IDEMPOTENCY_CONFLICT / PRICE_CONFLICT / MENU_VERSION_STALE / ORDER_STATE_ERROR**
+  CONFLICT --> FAILED_FINAL: operator abandons / unrecoverable
+  CONFLICT --> PENDING: operator resolves (e.g. refresh menu, new create op)
+  CONFIRMED --> [*]
+```
+
+\* При kill во время `IN_PROGRESS` после reboot операция поднимается как `UNKNOWN_RESULT` (нельзя считать ни успехом, ни отказом).  
+\*\* `ORDER_STATE_ERROR` для кухни: не auto-retry с тем же target, если сервер уже в другом состоянии — reconcile + UI.
+
+### 5.4. Поведение при сбоях
+
+| Событие | Поведение |
+|---------|-----------|
+| Закрытие приложения mid-request | После cold start: op `IN_PROGRESS`/`UNKNOWN_RESULT` → identical retry или reconcile |
+| Перезагрузка планшета | Outbox durable в Room; SyncWorker на boot |
+| Нет сети | Остаётся `PENDING`/`RETRY_WAIT`; UI показывает pending count |
+| Timeout / 5xx | `UNKNOWN_RESULT` или `RETRY_WAIT`; **тот же** operation_id/payload |
+| HTTP 4xx Validation | `CONFLICT`/`FAILED_FINAL` по коду; **не** крутить бесконечно |
+| `PRICE_CONFLICT` / `MENU_VERSION_STALE` | `CONFLICT`; заказ локально виден; оператор обновляет меню / подтверждает политику |
+| `IDEMPOTENCY_CONFLICT` | `CONFLICT`; **не** генерировать новый UUID автоматически |
+| Повтор идентичного запроса | Сервер возвращает cached/idempotent 200 → `CONFIRMED` |
+| Payment до create ACK | Запрещено: dependency edge `CONFIRM_PAYMENT.depends_on = ORDER_CREATE` |
+
+### 5.5. Совместимость с текущей идемпотентностью
+
+| Серверный механизм | Клиентский outbox |
+|--------------------|-------------------|
+| `orders.id` + `create_operation_id` + hash | `ORDER_CREATE.operation_id` = create_operation_id; payload frozen incl. `client_created_at` |
+| `payment_operation_id` + hash | Отдельная строка outbox; `paid_at` frozen once |
+| `KitchenStatusIdempotencyReceipt` | `KITCHEN_ITEM_STATUS.operation_id`; baseline/target как в `KitchenPendingOps` |
+
+**Правило:** outbox **не** вводит второй слой id. Он хранит те же UUID, что уже шлёт online-клиент.
+
+---
+
+## 6. Синхронизация заказов (Operator)
+
+### 6.1. Offline create flow
+
+```mermaid
+sequenceDiagram
+  participant Op as Operator UI
+  participant Repo as OrderRepository
+  participant Room as Room
+  participant OB as Outbox
+  participant Sync as SyncEngine
+  participant API as POST /orders/
+
+  Op->>Repo: Confirm create (cart frozen)
+  Repo->>Room: insert local_order + items (PENDING_SYNC, UNPAID)
+  Repo->>OB: ORDER_CREATE (PENDING, frozen payload)
+  Repo-->>Op: Show "ожидает синхронизации" + local id
+  Sync->>OB: claim IN_PROGRESS
+  Sync->>API: identical body
+  alt 201/200 idempotent
+    API-->>Sync: Order DTO (number, totals)
+    Sync->>Room: SYNCED, server_number, server_total
+    Sync->>OB: CONFIRMED + server_result
+  else PRICE_CONFLICT / MENU_VERSION_STALE
+    API-->>Sync: 409
+    Sync->>OB: CONFLICT
+    Sync->>Room: sync_status=CONFLICT
+    Op->>Op: Show both prices / refresh menu
+  else Network/5xx
+    Sync->>OB: UNKNOWN_RESULT / RETRY_WAIT
+  end
+```
+
+### 6.2. Цены и конфликты
+
+1. Локально сохраняется **client snapshot** (копейки `Long`).
+2. Сервер **пересчитывает** из каталога; клиентская цена не авторитетна.
+3. Если snapshot ≠ catalog → сервер **отклоняет** (`PRICE_CONFLICT` / `MENU_VERSION_STALE`) — **молчаливой подмены цены нет** (текущее поведение `OrderProcessingService`).
+4. UI обязан показать расхождение; варианты (продуктовые, реализация позже):
+   - обновить кэш меню и создать **новую** операцию (новые UUID) с актуальными snapshots;
+   - или (будущая политика) явный confirm «принять серверную цену» отдельным payload — **не** silently.
+5. Idempotent retry уже accepted заказа → вернуть существующий без пересчёта.
+
+### 6.3. Оплата offline
+
+- Create offline **не** выставляет `PAID`.
+- `ORDER_CONFIRM_PAYMENT` в outbox только после:
+  - create `CONFIRMED`/`SYNCED`;
+  - явного чекбокса оператора («заказ уже оплачен»);
+  - frozen `payment_method` / `payment_reference` / `paid_at` / `payment_operation_id`.
+- Аудит остаётся серверным (`AuditLog PAYMENT_CONFIRMED`, `OPERATOR_MANUAL`).
+- Пока create не synced — UI: «сначала дождитесь синхронизации заказа».
+
+### 6.4. Отображение
+
+| Состояние | UI |
+|-----------|-----|
+| `PENDING_SYNC` | Бейдж «ожидает сервер»; нет серверного номера |
+| `SYNCED` | Номер заказа, server total (если ≠ preview — показать оба) |
+| `CONFLICT` | Блокировка оплаты; действия разрешения |
+| `UNKNOWN_RESULT` на create | «Результат неизвестен — безопасный повтор» |
+
+---
+
+## 7. Синхронизация кухни (HOT / COLD / GRILL)
+
+### 7.1. As-is правила, которые сохраняем
+
+- Нет optimistic update.
+- Один pending op на `itemId`.
+- `unknownResult` → identical retry; другой target заблокирован.
+- `idempotencyConflict` → не mint новый UUID.
+- Reconcile **только** после `unknownResult` (in-flight snapshot не чистит pending).
+- Станция только с устройства сервера.
+
+### 7.2. Что класть в durable queue
+
+| Действие | В outbox offline? | Почему |
+|----------|-------------------|--------|
+| `NEW→PREPARING`, `PREPARING→READY`, `*→CANCELLED` | **Да (с оговорками)** | Уже идемпотентны на сервере; нужно переживать reboot |
+| Мутация «чужой» станции | Нет | Сервер 404 |
+| Accept статуса без REST confirm | Нет | Запрещён optimistic UI |
+
+**Оговорка:** даже при durable outbox перед отображением READY/PREPARING UI ждёт серверного confirm (как сейчас). Локальная очередь ≠ локальный показ целевого статуса.
+
+### 7.3. Конфликты при восстановлении связи
+
+```mermaid
+flowchart TD
+  A[Local pending ITEM_STATUS] --> B{Push}
+  B -->|200 same/hash| C[CONFIRMED + refresh board]
+  B -->|ORDER_STATE_ERROR| D[Refresh item]
+  D --> E{Server status}
+  E -->|== target| C
+  E -->|== baseline| F[Keep op / operator retry]
+  E -->|other| G[CONFLICT UI: do not overwrite server]
+  B -->|IDEMPOTENCY_CONFLICT| H[Freeze op; investigation]
+  B -->|5xx/Network| I[UNKNOWN_RESULT; same op_id]
+```
+
+**Нельзя:** молча перезаписать серверный статус локальным желаемым.  
+**Нельзя:** потерять `operation_id` после UNKNOWN.
+
+### 7.4. Board cache
+
+- `kitchen_item_cache` обновляется из REST list/detail.
+- WS `items.created` / `status_changed` → enqueue REST refresh (уже так).
+- Dedup по `item.id`.
+- При offline: показывать **последний успешный** cache + явный баннер offline; новые серверные заказы не появятся до reconnect (нет P2P).
+
+---
+
+## 8. Протокол синхронизации
+
+### 8.1. Кто инициирует
+
+| Триггер | Действие |
+|---------|----------|
+| User action | Local write + outbox insert |
+| Connectivity restored | SyncEngine.flush() |
+| App foreground / boot | flush + pull |
+| WorkManager periodic | flush (и позже pull), отдельно от heartbeat |
+| Kitchen WS event | pull/refresh kitchen (не замена outbox) |
+| Manual «Синхронизировать» | flush + pull |
+
+### 8.2. Порядок отправки
+
+1. Топологическая сортировка по `depends_on_operation_id`.
+2. FIFO внутри одного entity при равных зависимостях.
+3. **Не** отправлять `CONFIRM_PAYMENT` до `ORDER_CREATE` CONFIRMED.
+4. Kitchen ops независимы от operator create (разные устройства), но на одном device — по `created_at`.
+
+### 8.3. Batch vs single
+
+**MVP recommendation:** одиночные REST-вызовы существующих endpoints (уже идемпотентны).  
+Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); не внедрять на 6.1; при появлении — обёртка над теми же domain services.
+
+### 8.4. Pull / catch-up
+
+**Сейчас:** kitchen pull = `GET /kitchen/orders/` (+ status filters); operator orders list существует, но не используется как event log.  
+**Целевое (после backend sync stage):** `server_events` + cursor `after_seq` как в `SYNC.md`.  
+**До появления event log:** SyncEngine делает REST snapshots (menu, kitchen board, order by id).
+
+### 8.5. Несколько планшетов
+
+| Сценарий | Правило |
+|----------|---------|
+| 1 OPERATOR + 3 KITCHEN | Server fan-out; kitchen видит только свою станцию |
+| 2 OPERATOR (будущее) | Разные `operation_id` / `order.id`; сервер — арбитр |
+| Offline A, online B | Нет обмена заказами без сервера |
+| Одновременный status change | Unique receipt / state machine; loser → `ORDER_STATE_ERROR` → refresh |
+
+### 8.6. Частичная синхронизация
+
+- Create OK, payment fail → заказ SYNCED/UNPAID; payment op RETRY/UNKNOWN.
+- Create UNKNOWN, later reconcile finds order → mark CONFIRMED without second create payload change.
+- Crash after server success before local ACK → identical retry returns existing → CONFIRMED.
+
+---
+
+## 9. API-контракты (использование / будущие)
+
+### 9.1. Использовать как есть (не менять на 6.1)
+
+- `POST /api/v1/orders/`
+- `POST /api/v1/orders/{id}/confirm-payment/`
+- `GET /api/v1/kitchen/orders/`
+- `GET /api/v1/kitchen/items/{id}/`
+- `POST /api/v1/kitchen/items/{id}/status/`
+- `GET /api/v1/menu/`
+- `ws/v1/kitchen/`
+
+### 9.2. Будущие (из `SYNC.md`, не реализовывать здесь)
+
+- `POST /api/v1/sync/push/`
+- `GET /api/v1/sync/pull/?after_seq=`
+- `POST /api/v1/sync/ack/`
+- `ws/sync/` (optional accelerator)
+
+Пока их нет, SyncEngine эмулирует push через §9.1.
+
+### 9.3. Сообщения ошибок (клиентская классификация)
+
+Уже отражено в Android classifiers:
+
+| Код | Create | Payment | Kitchen |
+|-----|--------|---------|---------|
+| Network/Timeout/5xx | UNKNOWN | UNKNOWN | UNKNOWN |
+| VALIDATION / BONUS_REDEEM | FINAL | FINAL | FINAL |
+| PRICE_CONFLICT / MENU_VERSION_STALE | CONFLICT (final for this op) | — | — |
+| IDEMPOTENCY_CONFLICT | keep / investigate | keep | keep |
+| ORDER_STATE_ERROR | — | FINAL-ish | refresh + clear or conflict |
+
+---
+
+## 10. Сценарии ошибок (сводка)
+
+1. **Offline create → reconnect → success:** номер появляется; кухня получает items via WS/REST.  
+2. **Offline create → PRICE_CONFLICT:** заказ локально CONFLICT; меню refresh; новый create только с новыми UUID.  
+3. **Create UNKNOWN → reboot → retry same op:** server returns existing or creates once.  
+4. **Payment before sync:** blocked by dependency.  
+5. **Kitchen UNKNOWN + WS snapshot mid-flight:** in-flight not cleared; after markUnknown reconcile may clear if target reached.  
+6. **Two stations same item:** impossible (station scoped).  
+7. **Token revoked mid-sync:** Unauthorized → stop push; UI re-pair; outbox preserved encrypted locally.
+
+---
+
+## 11. План последующих этапов реализации
+
+| Этап | Содержание |
+|------|------------|
+| **6.2** | Room schema: menu cache, local_order/items, outbox, sync_state; migrations; DAO |
+| **6.3** | Operator: write-local create; SyncEngine push ORDER_CREATE; conflict UI |
+| **6.4** | Durable payment outbox after synced create; audit-preserving confirm |
+| **6.5** | Durable kitchen pending/outbox; migrate KitchenPendingOps → Room |
+| **6.6** | WorkManager SyncWorker; boot recovery UNKNOWN→retry/reconcile |
+| **6.7** | (Backend, отдельный этап) sync push/pull/ack + server_events если потребуется масштабирование |
+| **6.8** | Tests: crash mid-flight, price conflict, no duplicate orders, kitchen race |
+
+**Не начинать** реализацию в рамках 6.1.
+
+---
+
+## 12. Открытые вопросы и расхождения docs ↔ код
+
+| # | Вопрос / расхождение | Рекомендация |
+|---|----------------------|--------------|
+| 1 | `PROJECT_SPEC` kitchen statuses включают `ACCEPTED`; код — `NEW/PREPARING/READY/CANCELLED` | Проектировать offline по **коду** |
+| 2 | `PROJECT_SPEC` order statuses `PARTIALLY_READY` / `COMPLETED`; код cooking `NEW/IN_PROGRESS/READY/CANCELLED` + payment separately | Не смешивать; COMPLETED/выдача — будущий этап |
+| 3 | `SYNC.md` предполагает server `sync_operations` уже | Реализовать клиентский outbox сначала на существующих REST; server sync envelope — позже |
+| 4 | Нужен ли explicit «accept server price» API? | Открыто; default — reject + refresh menu |
+| 5 | Должен ли kitchen status enqueue при offline, если item ещё не в local cache? | Только для items, уже известных устройству (полученных online ранее) |
+| 6 | Clock skew `client_created_at` / `paid_at` | Хранить frozen ISO strings; сервер уже парсит |
+| 7 | Multi-operator devices | Вне текущего MVP железа; архитектура UUID это допускает |
+| 8 | Нужен ли pull menu version watermark отдельным endpoint? | Пока достаточно `GET /menu/` snapshot |
+
+---
+
+## 13. Проверка совместимости (чеклист 6.1)
+
+| Критерий | Оценка |
+|----------|--------|
+| Совместимость с текущим Android Foundation / Operator / Kitchen | Да: outbox использует те же DTO/UUID |
+| Не нарушает серверную идемпотентность | Да: те же operation_id + payload |
+| Не меняет серверные цены задним числом | Да: CONFLICT path, no silent accept |
+| Не теряет операции при перезапуске | Да: Room outbox (to-be) |
+| Масштаб станций / планшетов | Да: station-scoped kitchen; server fan-out |
+| Backend/API не меняются на 6.1 | Да: docs only |
+
+---
+
+## 14. Итог
+
+Этап 6.1 фиксирует **целевую** offline-first архитектуру: Room как локальный источник UI-данных, durable Outbox с жёсткой идемпотентностью, сервер как авторитет денег и статусов, WebSocket как уведомление. Реализация начнётся с 6.2 без ломки существующих REST-контрактов.
