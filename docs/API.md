@@ -1,199 +1,178 @@
 # API Restaurant POS
 
-**Версия:** 1.0  
+**Версия:** 1.2  
 **Base URL:** `http://<server-ip>:8000/api/v1/`  
 **Стиль:** Django REST Framework  
-**Основание:** PROJECT_SPEC.md §12, §14
+**Основание:** PROJECT_SPEC.md v2.2  
+**MVP:** внутренние заказы; без import API
 
 ---
 
 ## 1. Общие соглашения
 
-### 1.1. Формат
+### Формат
 
-- JSON (`Content-Type: application/json`)
-- UUID в path и теле — строка RFC 4122
-- Деньги — строки decimal (`"12.50"`) или числа с фиксированной точностью; клиент обязан не использовать binary float для расчётов
-- Даты — ISO-8601 UTC (`2026-11-30T13:05:00Z`)
+JSON; UUID; деньги — decimal-строки; даты — ISO-8601 UTC.
 
-### 1.2. Авторизация
+### Два независимых механизма auth
+
+| Механизм | Назначение |
+|----------|------------|
+| **User JWT** | Пользователь (ADMIN / OPERATOR / …): login → access + refresh |
+| **Device Token** | Зарегистрированное устройство после pairing |
+
+Типичные заголовки после настройки планшета:
 
 ```http
-Authorization: Bearer <access_token>
+Authorization: Bearer <user_access_jwt>   # когда нужен пользовательский контекст
 X-Device-Id: <device_uuid>
+X-Device-Token: <device_token>
 ```
 
-- User JWT: login/refresh.
-- Device должен быть зарегистрирован и `is_active=true`.
-- Для части device-only операций допускается device token (уточняется на этапе реализации auth), но RBAC всегда серверный.
+Кухонные операции могут опираться на Device Token + роль устройства; мутации заказов/меню/оплаты требуют User JWT с нужной ролью **и** активного устройства.
 
-### 1.3. Ошибки
-
-```json
-{
-  "error": {
-    "code": "VALIDATION_ERROR",
-    "message": "Human readable",
-    "details": {}
-  }
-}
-```
-
-Частые коды: `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`, `DUPLICATE_OPERATION`, `PAYMENT_NOT_CONFIRMED`, `STATION_MISMATCH`, `IDEMPOTENCY_CONFLICT`.
-
-### 1.4. Идемпотентность мутаций
-
-Клиент передаёт:
-
-```http
-Idempotency-Key: <operation_uuid>
-```
-
-или поле `operation_id` в теле sync/orders.  
-Повтор с тем же ключом → тот же результат, без повторного side-effect.
-
-### 1.5. Пагинация / фильтры
-
-```text
-?page=1&page_size=50
-?updated_since=<iso>
-?status=NEW
-```
-
-Ответы списков:
-
-```json
-{
-  "count": 100,
-  "next": "...",
-  "previous": null,
-  "results": []
-}
-```
+Ошибки: `{ "error": { "code", "message", "details" } }`.  
+Идемпотентность: `Idempotency-Key` / `operation_id`.
 
 ---
 
-## 2. Auth
+## 2. Auth (User JWT)
 
-| Method | Path | Роль | Описание |
-|--------|------|------|----------|
-| POST | `/auth/login/` | public | username/password → access + refresh |
-| POST | `/auth/refresh/` | public | refresh → access |
-| POST | `/auth/logout/` | auth | инвалидация refresh (blacklist/rotation) |
-
-**Login response (эскиз):**
-
-```json
-{
-  "access": "...",
-  "refresh": "...",
-  "user": {
-    "id": "...",
-    "username": "operator1",
-    "role": "OPERATOR"
-  }
-}
-```
+| Method | Path | Доступ | Описание |
+|--------|------|--------|----------|
+| POST | `/auth/login/` | public | → access, refresh, user |
+| POST | `/auth/refresh/` | public | |
+| POST | `/auth/logout/` | user JWT | |
 
 ---
 
-## 3. Devices
+## 3. Devices и pairing
 
-| Method | Path | Роль | Описание |
-|--------|------|------|----------|
-| POST | `/devices/register/` | auth (bootstrap) | Регистрация планшета |
-| GET | `/devices/` | OPERATOR/ADMIN | Список устройств |
-| GET | `/devices/{id}/` | OPERATOR/ADMIN | Детали |
-| PATCH | `/devices/{id}/` | ADMIN | Активация, переименование, station |
-| POST | `/devices/heartbeat/` | device | last_seen_at + app_version |
+Самостоятельная регистрация без разрешения администратора **запрещена**.
 
-**Register body:**
+### 3.1. Процесс первоначальной привязки
+
+1. ADMIN (User JWT) создаёт одноразовый pairing code с типом устройства и (для кухни) station.  
+2. Оператор/техник вводит код на планшете.  
+3. Планшет вызывает `POST /devices/pair/` с кодом и данными устройства (**без** Device Token).  
+4. Сервер проверяет код (hash, expiry, not used, not revoked), создаёт `devices`, выдаёт **Device Token один раз**.  
+5. Код помечается использованным.  
+6. ADMIN может отозвать Device Token (`revoke`).
+
+### 3.2. Endpoints
+
+| Method | Path | Доступ | Описание |
+|--------|------|--------|----------|
+| POST | `/devices/pairing-codes/` | ADMIN | Создать код |
+| GET | `/devices/` | ADMIN, OPERATOR | Список |
+| GET | `/devices/{id}/` | ADMIN, OPERATOR | Детали |
+| PATCH | `/devices/{id}/` | ADMIN | Имя, active, station |
+| POST | `/devices/pair/` | public + valid code | Регистрация + выдача token |
+| POST | `/devices/{id}/revoke/` | ADMIN | Отзыв Device Token / deactivate |
+| POST | `/devices/heartbeat/` | device token | last_seen, app_version |
+
+**Create pairing code (ADMIN):**
 
 ```json
 {
-  "id": "device-uuid-from-client",
-  "name": "Kitchen Hot 1",
   "device_type": "KITCHEN",
   "kitchen_station_code": "HOT",
-  "app_version": "1.0.0"
+  "name_hint": "Hot tablet 1",
+  "ttl_minutes": 30
 }
 ```
 
-Ответ включает device token (показать один раз) и назначенную роль.
+Ответ (код показать один раз):
 
-**Правила:**
+```json
+{
+  "id": "...",
+  "code": "AB12-CD34",
+  "expires_at": "..."
+}
+```
 
-- `KITCHEN` без station → 400.
-- Повторная регистрация того же `id` — обновление метаданных, не дубль записи.
+**Pair (планшет):**
+
+```json
+{
+  "code": "AB12-CD34",
+  "device_id": "uuid-from-client",
+  "name": "Kitchen Hot 1",
+  "app_version": "1.0.0",
+  "meta": {}
+}
+```
+
+Ответ:
+
+```json
+{
+  "device": { "id": "...", "device_type": "KITCHEN", "kitchen_station_code": "HOT", "role": "KITCHEN" },
+  "device_token": "<show-once>"
+}
+```
+
+Правила: KITCHEN без station → 400; повторный pair с тем же использованным кодом → 400; отозванный token → 401 на защищённых API.
 
 ---
 
 ## 4. Menu
 
-| Method | Path | Роль | Описание |
-|--------|------|------|----------|
-| GET | `/menu/` | OPERATOR, KITCHEN(read) | Сводный snapshot: categories + products + availability |
-| GET | `/menu/categories/` | OPERATOR | Список |
-| POST | `/menu/categories/` | OPERATOR | Создание |
-| PATCH | `/menu/categories/{id}/` | OPERATOR | Изменение |
-| GET | `/menu/products/` | OPERATOR | Список |
-| POST | `/menu/products/` | OPERATOR | Создание |
-| PATCH | `/menu/products/{id}/` | OPERATOR | Изменение цены/станции/флагов |
-| GET | `/menu/stations/` | auth | Кухонные направления |
-| POST | `/menu/stations/` | OPERATOR/ADMIN | Новая станция |
-| PUT | `/menu/products/{id}/availability/` | OPERATOR | Стоп-лист |
+| Method | Path | Роль |
+|--------|------|------|
+| GET | `/menu/` | OPERATOR; KITCHEN read |
+| GET/POST | `/menu/categories/` | OPERATOR |
+| PATCH | `/menu/categories/{id}/` | OPERATOR |
+| GET/POST | `/menu/products/` | OPERATOR |
+| PATCH | `/menu/products/{id}/` | OPERATOR |
+| GET | `/menu/stations/` | auth device |
+| POST | `/menu/stations/` | OPERATOR/ADMIN |
+| PUT | `/menu/products/{id}/availability/` | OPERATOR |
 
-`GET /menu/?since_version=` — инкрементальная синхронизация справочника по `version`.
-
-Каждое изменение меню публикует `server_events` типа `MENU_*`.
+Инкремент: `?since_version=`. События `MENU_*`.
 
 ---
 
 ## 5. Promotions
 
-| Method | Path | Роль | Описание |
-|--------|------|------|----------|
-| GET | `/promotions/` | OPERATOR | Список |
-| POST | `/promotions/` | OPERATOR | Создание |
-| GET | `/promotions/{id}/` | OPERATOR | Детали |
-| PATCH | `/promotions/{id}/` | OPERATOR | Редактирование |
-
-Кухня — **403**.
-
-Изменение акции не ретроактивно для заказов (снимки).
+CRUD для OPERATOR. Kitchen → 403. Изменения не ретроактивны.
 
 ---
 
 ## 6. Customers & Loyalty
 
-| Method | Path | Роль | Описание |
-|--------|------|------|----------|
-| GET | `/customers/` | OPERATOR | Поиск (phone, name) |
-| POST | `/customers/` | OPERATOR | Создание + выпуск QR |
-| GET | `/customers/{id}/` | OPERATOR | Карточка |
-| POST | `/customers/scan/` | OPERATOR | `{ "qr_token": "..." }` |
-| GET | `/customers/{id}/loyalty/` | OPERATOR | Баланс + последние tx + personal promos |
-| POST | `/customers/{id}/loyalty/redeem/` | OPERATOR | Списание (через LoyaltyService) |
-| POST | `/customers/{id}/loyalty/adjust/` | OPERATOR/ADMIN | Ручная корректировка с reason |
+| Method | Path | Примечание |
+|--------|------|------------|
+| GET/POST `/customers/` | | |
+| GET `/customers/{id}/` | | |
+| POST `/customers/scan/` | `{ "qr_token" }` | |
+| GET `/customers/{id}/loyalty/` | | |
+| POST `/customers/{id}/loyalty/redeem/` | | **только online**; серверная транзакция |
+| POST `/customers/{id}/loyalty/adjust/` | | ADMIN/OPERATOR + reason |
 
-Начисление за заказ — **не** отдельный публичный «нажми и начисли», а следствие `ORDER_COMPLETED` внутри сервиса (с идемпотентным `operation_id`).
+Accrual — следствие `ORDER_COMPLETED` на сервере, не отдельная «кнопка начислить» в обход сервиса.
+
+Offline redeem → клиент **не** ставит заказ с бонусами; API redeem без сервера недоступен (см. SYNC.md).
 
 ---
 
-## 7. Orders
+## 7. Orders (внутренние, MVP)
 
-| Method | Path | Роль | Описание |
-|--------|------|------|----------|
-| GET | `/orders/` | OPERATOR | Фильтры по статусу, дате, source |
-| POST | `/orders/` | OPERATOR | Создание внутреннего заказа |
-| GET | `/orders/{id}/` | OPERATOR | Детали + items + events |
-| POST | `/orders/{id}/cancel/` | OPERATOR | Отмена (событие) |
-| POST | `/orders/{id}/items/` | OPERATOR | ITEM_ADDED после создания |
-| POST | `/orders/{id}/items/{item_id}/cancel/` | OPERATOR | ITEM_CANCELLED |
-| POST | `/orders/{id}/complete/` | OPERATOR | Выдача → COMPLETED |
-| POST | `/orders/{id}/confirm-payment/` | OPERATOR | Явное подтверждение оплаты |
+| Method | Path | Описание |
+|--------|------|----------|
+| GET | `/orders/` | Список / фильтры |
+| POST | `/orders/` | Создание INTERNAL_OPERATOR |
+| GET | `/orders/{id}/` | Детали + items + events |
+| POST | `/orders/{id}/cancel/` | Отмена |
+| POST | `/orders/{id}/items/` | ITEM_ADDED |
+| POST | `/orders/{id}/items/{item_id}/cancel/` | ITEM_CANCELLED |
+| POST | `/orders/{id}/complete/` | COMPLETED + accrual |
+| POST | `/orders/{id}/confirm-payment/` | Ручное подтверждение оплаты |
 
-### 7.1. Create order body
+`source` выставляет сервер: `INTERNAL_OPERATOR`. Клиент не подменяет источник.
+
+### 7.1. Create
 
 ```json
 {
@@ -201,7 +180,8 @@ Idempotency-Key: <operation_uuid>
   "id": "order-uuid",
   "customer_id": null,
   "comment": "",
-  "payment_confirmed": true,
+  "client_created_at": "2026-11-30T12:00:00Z",
+  "menu_version": 42,
   "bonus_to_spend": "0.00",
   "promotion_ids": [],
   "items": [
@@ -209,7 +189,14 @@ Idempotency-Key: <operation_uuid>
       "id": "item-uuid",
       "product_id": "uuid",
       "quantity": 1,
-      "comment": ""
+      "comment": "",
+      "client_snapshot": {
+        "product_name": "Суп",
+        "unit_price": "10.00",
+        "discount": "0.00",
+        "kitchen_station_code": "HOT",
+        "menu_version": 42
+      }
     }
   ]
 }
@@ -217,209 +204,97 @@ Idempotency-Key: <operation_uuid>
 
 Сервер:
 
-1. Валидирует idempotency `operation_id`.
-2. Требует `payment_confirmed=true` для `payment_status=PAID`.
-3. Вызывает `OrderProcessingService` + `PricingService`.
-4. Пишет snapshots, events, server_events.
-5. Возвращает полный order DTO.
+1. Idempotency по `operation_id` / `id`.  
+2. Не принимает `bonus_to_spend > 0`, если списание не подтверждено серверным redeem в той же бизнес-операции (см. ORDER_PROCESSING).  
+3. Применяет PricingService; сверяет клиентский снимок с каталогом (политика конфликтов цен — SYNC / ORDER_PROCESSING).  
+4. **Не** молча переписывает уже принятый снимок заказа при позднем изменении меню.  
+5. Пишет events и возвращает DTO.
 
-### 7.2. Order DTO (эскиз)
+Создание заказа **не** делает заказ PAID само по себе.
+
+### 7.2. Confirm payment (OPERATOR)
 
 ```json
 {
-  "id": "...",
-  "number": 105,
-  "source": "INTERNAL_OPERATOR",
-  "payment_status": "PAID",
-  "cooking_status": "NEW",
-  "subtotal": "40.00",
-  "discount_total": "0.00",
-  "bonus_spent": "0.00",
-  "total": "40.00",
-  "items": [
-    {
-      "id": "...",
-      "product_id": "...",
-      "product_name_snapshot": "Суп",
-      "unit_price_snapshot": "10.00",
-      "kitchen_station_code": "HOT",
-      "quantity": 1,
-      "status": "NEW"
-    }
-  ],
-  "events": []
+  "operation_id": "uuid",
+  "payment_method": "CASH_EXTERNAL",
+  "payment_reference": "optional",
+  "paid_at": "2026-11-30T12:05:00Z"
 }
 ```
+
+Сервер:
+
+- Проверяет User JWT (OPERATOR/ADMIN) и активное устройство.  
+- Игнорирует «голый» client boolean как доказательство.  
+- Пишет `payment_status=PAID`, `payment_confirmation_source=OPERATOR_MANUAL`, `payment_confirmed_by`, method/reference/paid_at.  
+- `PAYMENT_CONFIRMED` event + audit_logs.
+
+`TRUSTED_EXTERNAL` — только после MVP.
+
+### 7.3. Order DTO (эскиз)
+
+Включает `source`, cooking/payment status, суммы, items со snapshots, payment audit fields, events.
 
 ---
 
-## 8. Order Sources (import)
+## 8. Источники заказов
 
-| Method | Path | Роль | Описание |
-|--------|------|------|----------|
-| GET | `/order-sources/` | OPERATOR/ADMIN | Список источников |
-| GET | `/order-sources/{id}/status/` | OPERATOR/ADMIN | Состояние адаптера |
-| POST | `/order-sources/import/` | system/ADMIN | Импорт внешнего заказа |
+**В API MVP нет** `POST /order-sources/import/` и нет DTO импорта.
 
-**Import body:**
-
-```json
-{
-  "source_code": "EXTERNAL_DATABASE",
-  "external_id": "EXT-99881",
-  "external_status": "PAID",
-  "payment_status": "PAID",
-  "received_at": "2026-11-30T12:00:00Z",
-  "customer": { "phone": "+7...", "external_ref": "..." },
-  "items": [
-    { "external_product_code": "SKU-1", "quantity": 2, "price": "15.00", "name": "..." }
-  ],
-  "bonuses_already_accrued": false,
-  "raw": {}
-}
-```
-
-Ответы:
-
-- `201 Created` — новый order.
-- `200 OK` + `import_status=DUPLICATE` — повтор, существующий `order_id`.
-- `422` — не удалось сопоставить товары.
-
-Защита: unique `(source, external_id)`.
+Источник — поле заказа, выставляемое ядром.  
+Будущий import API проектируется вместе с реальной интеграцией.
 
 ---
 
 ## 9. Kitchen
 
-| Method | Path | Роль | Описание |
-|--------|------|------|----------|
-| GET | `/kitchen/orders/` | KITCHEN | Активные позиции **только своей станции** |
-| GET | `/kitchen/orders/history/` | KITCHEN | История цеха |
-| POST | `/kitchen/items/{id}/status/` | KITCHEN | Смена статуса позиции |
+| Method | Path |
+|--------|------|
+| GET | `/kitchen/orders/` |
+| GET | `/kitchen/orders/history/` |
+| POST | `/kitchen/items/{id}/status/` |
 
-**Status body:**
-
-```json
-{
-  "operation_id": "uuid",
-  "status": "ACCEPTED",
-  "at": "2026-11-30T12:01:00Z"
-}
-```
-
-Сервер проверяет:
-
-- устройство KITCHEN;
-- `item.kitchen_station == device.kitchen_station`;
-- допустимый переход статусов;
-- идемпотентность `operation_id`.
-
-Затем: `order_events` + пересчёт order status + `server_events` (OPERATOR + station scope).
-
-Запрещено с кухни: меню, цены, акции, посетители, бонусы, создание заказов.
+Только своя station; state machine; idempotent `operation_id`.
 
 ---
 
 ## 10. Sync
 
-| Method | Path | Роль | Описание |
-|--------|------|------|----------|
-| POST | `/sync/push/` | device | Пакет локальных операций |
-| GET | `/sync/pull/` | device | События после cursor |
-| POST | `/sync/ack/` | device | Подтверждение обработки |
+| Method | Path |
+|--------|------|
+| POST | `/sync/push/` |
+| GET | `/sync/pull/?after_seq=` |
+| POST | `/sync/ack/` |
 
-Подробный контракт — `SYNC.md`. Краткие эскизы:
-
-### Push
-
-```json
-{
-  "device_id": "uuid",
-  "operations": [
-    {
-      "id": "op-uuid",
-      "type": "ORDER_CREATE",
-      "payload": {},
-      "client_timestamp": "..."
-    }
-  ]
-}
-```
-
-### Pull
-
-```http
-GET /sync/pull/?after_seq=1200&limit=100
-```
-
-```json
-{
-  "events": [
-    {
-      "id": "evt-uuid",
-      "seq": 1201,
-      "type": "ITEM_READY",
-      "payload": {},
-      "created_at": "..."
-    }
-  ],
-  "server_time": "..."
-}
-```
-
-### Ack
-
-```json
-{
-  "device_id": "uuid",
-  "acked_seqs": [1201, 1202],
-  "acked_event_ids": ["evt-uuid"]
-}
-```
+Требуют Device Token (+ User JWT для пользовательских операций в payload, где применимо).  
+Контракт — `SYNC.md`.
 
 ---
 
 ## 11. WebSocket
 
-**URL:** `ws://<server-ip>:8000/ws/sync/?device_id=<uuid>`  
-Auth: token query/header.
-
-**Server → client:**
-
-```json
-{
-  "type": "server_event",
-  "event": { "id": "...", "seq": 1201, "type": "ORDER_CREATED", "payload": {} }
-}
-```
-
-**Client → server:** optional ping / ack hints (основной ack — HTTP).
-
-При reconnect клиент обязан сделать `pull?after_seq=last`.
+`ws://<server>/ws/sync/` с device auth.  
+Catch-up через pull обязателен после reconnect.
 
 ---
 
-## 12. Матрица доступа (сводка)
+## 12. Матрица доступа (MVP)
 
-| Ресурс | OPERATOR | KITCHEN | Notes |
-|--------|----------|---------|-------|
-| Auth | ✓ | ✓ | |
-| Devices register/heartbeat | ✓ | ✓ | list — operator |
-| Menu write | ✓ | ✗ | read optional |
-| Promotions | ✓ | ✗ | |
-| Customers/Loyalty | ✓ | ✗ | |
-| Orders create/cancel/complete | ✓ | ✗ | |
-| Kitchen status | ✗* | ✓ | *operator видит статусы через orders |
-| Sync push/pull/ack | ✓ | ✓ | payload ограничен ролью |
-| Order import | ADMIN/system | ✗ | |
-
-\* Оператор наблюдает готовность через `/orders/`, не через kitchen mutation API.
+| Ресурс | ADMIN | OPERATOR | KITCHEN |
+|--------|-------|----------|---------|
+| Pairing codes | ✓ | ✗ | ✗ |
+| Pair device | — (public+code) | — | — |
+| Revoke device | ✓ | ✗ | ✗ |
+| Menu write | ✓ | ✓ | ✗ |
+| Orders / payment confirm | ✓ | ✓ | ✗ |
+| Loyalty redeem | ✓ | ✓ | ✗ |
+| Kitchen status | ✗ | read via orders | ✓ |
+| Sync | ✓ | ✓ | ✓ |
+| Import external | — | — | — |
 
 ---
 
-## 13. Версионирование API
+## 13. Версионирование
 
-- Префикс `/api/v1/` обязателен.
-- Breaking changes — только `/api/v2/`.
-- Аддитивные поля в DTO допустимы в v1 при backward-compatible клиентах.
-- Изменения контрактов документируются вместе с миграциями моделей.
+Префикс `/api/v1/`. Breaking → `/api/v2/`.

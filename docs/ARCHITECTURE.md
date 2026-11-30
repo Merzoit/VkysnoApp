@@ -1,284 +1,201 @@
 # Архитектура Restaurant POS
 
-**Версия:** 1.0  
-**Основание:** PROJECT_SPEC.md v2.0  
-**Статус:** согласовано к реализации после подтверждения плана
+**Версия:** 1.2  
+**Основание:** PROJECT_SPEC.md v2.2  
+**Статус:** ожидает подтверждения
 
 ---
 
 ## 1. Цели архитектуры
 
-Система должна:
+1. Local-First / Offline-First без зависимости от интернета.
+2. В MVP заказы создаёт **только оператор** (`INTERNAL_OPERATOR`).
+3. Единый `OrderProcessingService` — ядро, независимое от будущего источника.
+4. Четыре планшета первой версии: OPERATOR, HOT, COLD, GRILL.
+5. Целостность заказов: снимки цен, события, идемпотентность sync.
+6. Расширяемость без переписывания ядра (адаптеры после MVP).
 
-1. Работать без интернета (Local-First / Offline-First).
-2. Принимать заказы из независимых источников через единый конвейер.
-3. Распределять позиции по кухонным направлениям без дублирования.
-4. Сохранять целостность заказов (снимки цен, событийная история).
-5. Масштабироваться за пределы 4 планшетов без смены бизнес-модели.
+**Вне MVP:** `EXTERNAL_DATABASE`, `SELF_SERVICE_KIOSK`, import-таблицы/API/адаптеры.
 
 ---
 
 ## 2. Высокоуровневая схема
 
 ```text
-┌─────────────────────────────────────────────────────────────────┐
-│                        ИСТОЧНИКИ ЗАКАЗОВ                         │
-│  INTERNAL_OPERATOR │ EXTERNAL_DATABASE │ SELF_SERVICE_KIOSK(*)  │
-└──────────────────────────────┬──────────────────────────────────┘
-                               │ единый внутренний формат
-                               ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                     MINI PC (локальный сервер)                   │
-│  ┌──────────────┐  ┌───────────────────┐  ┌─────────────────┐  │
-│  │ Django REST  │  │ OrderProcessing   │  │ Sync Service    │  │
-│  │ Framework    │──│ Service           │──│ + Event Log     │  │
-│  └──────────────┘  └───────────────────┘  └────────┬────────┘  │
-│  ┌──────────────┐  ┌───────────────────┐           │           │
-│  │ Django       │  │ PricingService    │           │           │
-│  │ Channels WS  │  │ LoyaltyService    │           │           │
-│  └──────┬───────┘  └───────────────────┘           │           │
-│         │                                           │           │
-│  ┌──────▼───────────────────────────────────────────▼───────┐  │
-│  │                    PostgreSQL (Central DB)                │  │
-│  └──────────────────────────────────────────────────────────┘  │
-│  Redis (Channels / optional Celery) · Backup Service            │
-└──────────────────────────────┬──────────────────────────────────┘
-                               │ LAN Wi‑Fi / Ethernet
-          ┌────────────────────┼────────────────────┐
-          ▼                    ▼                    ▼
-   ┌─────────────┐      ┌─────────────┐      ┌─────────────┐
-   │ OPERATOR    │      │ HOT Kitchen │      │ COLD / GRILL│
-   │ Android     │      │ Android     │      │ Android     │
-   │ Room+SQLite │      │ Room+SQLite │      │ Room+SQLite │
-   │ SyncManager │      │ SyncManager │      │ SyncManager │
-   └─────────────┘      └─────────────┘      └─────────────┘
+┌──────────────────────────────────┐     ┌ · · · · · · · · · · · · · · · · · ┐
+│  ИСТОЧНИК MVP                    │     ·  БУДУЩИЕ ИСТОЧНИКИ (после MVP)   ·
+│  INTERNAL_OPERATOR               │     ·  EXTERNAL_DATABASE               ·
+│  (оператор Android)              │     ·  SELF_SERVICE_KIOSK              ·
+└────────────────┬─────────────────┘     ·  другие адаптеры                 ·
+                 │                         └ · · · · · · ┬ · · · · · · · · · ┘
+                 │ канонический CreateOrderCommand        │ (позже)
+                 ▼                                        ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│                         MINI PC (локальный сервер)                          │
+│  Django REST │ OrderProcessingService │ PricingService │ LoyaltyService     │
+│  Channels WS │ Sync / Event Log       │ Device pairing │ Audit / Backup     │
+│                              PostgreSQL                                     │
+└───────────────────────────────┬────────────────────────────────────────────┘
+                                │ LAN Wi‑Fi
+        ┌───────────────┬───────┴────────┬────────────────┐
+        ▼               ▼                ▼                ▼
+ ┌────────────┐  ┌────────────┐  ┌────────────┐  ┌────────────┐
+ │ OPERATOR   │  │ HOT        │  │ COLD       │  │ GRILL      │
+ │ Android    │  │ KITCHEN    │  │ KITCHEN    │  │ KITCHEN    │
+ │ Room+SQLite│  │ Room+SQLite│  │ Room+SQLite│  │ Room+SQLite│
+ │ SyncManager│  │ SyncManager│  │ SyncManager│  │ SyncManager│
+ └────────────┘  └────────────┘  └────────────┘  └────────────┘
 ```
 
-(*) SELF_SERVICE_KIOSK — задел архитектуры, реализация после первой версии.
+Четыре устройства — **отдельные** планшеты. COLD и GRILL не объединяются.
 
 ---
 
 ## 3. Ключевые принципы
 
-### 3.1. Local-First / Offline-First
+### 3.1. Offline-First
 
 | Правило | Описание |
-|--------|----------|
-| Write-local-first | Любое пользовательское действие сначала пишется в Room/SQLite |
-| Sync is asynchronous | Сеть — транспорт, не условие работы UI |
-| Eventual consistency | Устройства сходятся к состоянию сервера после восстановления связи |
-| Server is source of truth | При конфликте авторитет — сервер (с правилами разрешения) |
-| Visible sync state | Пользователь видит online/offline и число pending-операций |
+|---------|----------|
+| Write-local-first | Действие пользователя → Room, затем outbox |
+| Sync async | Сеть не блокирует UI (кроме запрещённых offline-операций) |
+| Server authority | Финальные деньги, бонусы, статусы — на сервере |
+| Visible sync state | Online/offline + pending count |
 
-### 3.2. Source-Independent Orders
+**Исключения MVP (требуют сервер):** списание бонусов; подтверждение оплаты с аудитом (см. SYNC / ORDER_PROCESSING).
 
-Все источники проходят через `OrderProcessingService`.  
-Ни один источник не пишет напрямую в кухонные таблицы и не шлёт события на планшеты в обход сервиса.
+### 3.2. Source-independent core
 
-### 3.3. Event-Sourced Order Mutations
+- Поле `orders.source` (`INTERNAL_OPERATOR` в MVP).
+- Вход: `CreateOrderCommand` → `OrderProcessingService`.
+- Будущий адаптер маппит внешний формат в тот же command.
+- В MVP **нет** таблиц import/mapping и import API.
 
-Состояние заказа меняется только через `order_events` / кухонные статус-события.  
-Полная перезапись заказа при каждом статусе запрещена.
+### 3.3. Event-sourced mutations + snapshots
 
-### 3.4. Immutable Snapshots
+Изменения заказа — через `order_events`.  
+Позиции хранят неизменяемые снимки (имя, цена, скидка, станция, версия меню).
 
-В `order_items` фиксируются название, цена, скидка и кухонное направление на момент создания.  
-Последующие правки меню/акций историю не меняют.
+### 3.4. Idempotency
 
-### 3.5. Idempotency Everywhere
+Каждая операция и событие — UUID. Повтор не создаёт дублей.
 
-Каждая клиентская операция и каждое серверное событие имеют UUID.  
-Повторная доставка не создаёт дубликатов сущностей, карточек кухни или бонусных начислений.
+### 3.5. Device trust
+
+Регистрация только через pairing code. User JWT ≠ Device Token.
 
 ---
 
-## 4. Backend: модульная структура Django
-
-Соответствует `PROJECT_SPEC.md` §16:
+## 4. Backend modules (MVP)
 
 | App | Ответственность |
 |-----|-----------------|
-| `accounts` | Пользователи, роли, JWT/токены |
-| `devices` | Регистрация устройств, heartbeat, права |
-| `menu` | Категории, блюда, availability / стоп-лист |
-| `kitchen_stations` | Кухонные направления (HOT/COLD/GRILL/…) |
-| `promotions` | Акции и правила применения |
-| `customers` | Посетители, QR-токены |
-| `loyalty` | Бонусные транзакции, настройки лояльности |
-| `orders` | Заказы, позиции, события, статусы |
-| `order_sources` | Адаптеры внешних источников, import logs |
-| `synchronization` | Sync queue server-side, event log, ack, device sync state |
-| `audit` | Аудит критических операций |
-| `system_settings` | Системные настройки, правила бонусов/скидок |
+| `accounts` | Users, roles, User JWT |
+| `devices` | Pairing codes, devices, device token, heartbeat, permissions |
+| `menu` | Categories, products, availability |
+| `kitchen_stations` | HOT / COLD / GRILL (+ будущие) |
+| `promotions` | Акции |
+| `customers` | Посетители, QR |
+| `loyalty` | Транзакции бонусов, settings |
+| `orders` | Orders, items, events, OrderProcessingService, `source` field |
+| `synchronization` | sync_operations, server_events, device_sync_state |
+| `audit` | Audit logs (в т.ч. оплата) |
+| `system_settings` | Системные настройки |
 
-### 4.1. Доменные сервисы (не View-логика)
+Отдельное Django-приложение `order_sources` и таблицы импорта в MVP **не нужны**. Константа источника — в домене orders.
 
-```text
-OrderProcessingService   — приём, валидация, создание, split по станциям, события
-PricingService           — цены, скидки, бонусы к сумме
-LoyaltyService           — начисление/списание через транзакции
-SyncOrchestrator         — приём push, формирование pull, ack
-KitchenDispatchService   — фильтрация событий по station для устройств
-DeviceAuthService        — регистрация, токены устройств, RBAC
-```
-
-Сервисы вызываются из DRF views / Channels consumers / import adapters.  
-Бизнес-логика не живёт в serializers и UI.
-
----
-
-## 5. Потоки данных
-
-### 5.1. Создание внутреннего заказа (оператор)
+### Доменные сервисы
 
 ```text
-UI → ViewModel → Repository → Room (PENDING sync)
-                              ↓
-                         SyncManager push
-                              ↓
-                    POST /api/v1/sync/push/  (или POST /orders/)
-                              ↓
-                    OrderProcessingService (транзакция)
-                              ↓
-              orders + order_items + order_events + server_events
-                              ↓
-              Channels → kitchen devices (по station)
-                              ↓
-              Kitchen SyncManager → Room → UI карточки
-```
-
-### 5.2. Внешний импорт
-
-```text
-External Adapter → единый DTO → OrderProcessingService
-                → unique(source_type, external_id)
-                → import_status / mapping
-```
-
-### 5.3. Смена статуса кухней
-
-```text
-Kitchen UI → локальный order_item status + sync_operation
-          → push → сервер валидирует роль/station
-          → order_event + пересчёт статуса заказа
-          → broadcast OPERATOR + другие заинтересованные устройства
+OrderProcessingService
+PricingService
+LoyaltyService
+SyncOrchestrator
+KitchenDispatchService
+DeviceAuthService          # pairing, token issue/revoke
+PaymentConfirmationService # аудит оплаты, RBAC
 ```
 
 ---
 
-## 6. Android-архитектура
+## 5. Потоки (MVP)
 
-### 6.1. Слои
+### 5.1. Создание заказа
 
 ```text
-┌──────────────────────────────────────────┐
-│ Presentation (Compose UI + ViewModels)   │
-├──────────────────────────────────────────┤
-│ Domain (use cases / pure Kotlin)         │
-├──────────────────────────────────────────┤
-│ Data                                      │
-│  ├── Room DAOs / Entities                 │
-│  ├── Repository implementations           │
-│  ├── SyncManager + SyncQueue              │
-│  ├── Retrofit API                         │
-│  └── WebSocket Client                     │
-├──────────────────────────────────────────┤
-│ Device (settings, camera QR, audio)       │
-└──────────────────────────────────────────┘
+Operator UI → Room (локальный снимок) → outbox
+           → sync push / POST /orders/
+           → OrderProcessingService
+           → orders + items + events + server_events
+           → WS/pull → HOT / COLD / GRILL (по station)
 ```
 
-Правила из §18:
+Кухня видит заказ только после server accept.
 
-- UI не вызывает API напрямую.
-- Repository — единственная точка доступа к данным для UI.
-- SyncManager — единственный компонент исходящей/входящей синхронизации.
-- Все локальные изменения сначала в SQLite.
-
-### 6.2. Варианты сборки / роли
-
-Одно приложение, конфигурация роли при регистрации устройства:
-
-| Device type | Role | UI modules |
-|-------------|------|------------|
-| `OPERATOR` | operator | orders, menu, promotions, customers, loyalty, sync status |
-| `KITCHEN` | kitchen + station | kitchen board, history (только своя станция) |
-
-Роль и `kitchen_station_id` хранятся локально после регистрации и проверяются сервером на каждой защищённой операции.
-
-### 6.3. Структура пакетов Android (предложение)
+### 5.2. Будущий источник (после MVP)
 
 ```text
-android/app/src/main/java/.../
-├── RestaurantPosApp.kt
-├── di/                      # Hilt modules
-├── core/
-│   ├── network/             # Retrofit, WS, interceptors
-│   ├── database/            # Room DB
-│   ├── sync/                # SyncManager, queue workers
-│   └── ui/                  # theme, common components
-├── features/
-│   ├── auth/
-│   ├── device/
-│   ├── menu/
-│   ├── orders/
-│   ├── kitchen/
-│   ├── customers/
-│   ├── loyalty/
-│   ├── promotions/
-│   └── syncstatus/
-└── domain/
-    ├── model/
-    └── usecase/
+Adapter → CreateOrderCommand → OrderProcessingService → тот же kitchen/sync
+```
+
+### 5.3. Статус кухни
+
+```text
+Kitchen UI → local + outbox → push → validate station/RBAC
+          → order_event + rollup → notify OPERATOR
 ```
 
 ---
 
-## 7. Реальное время и доставка
+## 6. Android
 
-| Канал | Назначение |
-|-------|------------|
-| WebSocket (Django Channels) | Мгновенная доставка `server_events` на подключённые устройства |
-| HTTP `GET /sync/pull/` | Catch-up после reconnect / missed WS frames |
-| HTTP `POST /sync/push/` | Исходящие локальные операции |
-| HTTP `POST /sync/ack/` | Подтверждение обработки события устройством |
-| Periodic poll | Страховка при «тихом» обрыве WS |
+Одно приложение; роль задаётся при pairing.
 
-**Инвариант:** WebSocket — ускоритель, не единственный источник истины.  
-Журнал `server_events` + `device_sync_state.last_event_seq` гарантируют восстановление.
+| Device | UI |
+|--------|-----|
+| OPERATOR | заказы, меню, акции, клиенты, лояльность, sync status |
+| HOT / COLD / GRILL | board + history только своей станции |
+
+Слои: Compose → Domain → Repository → Room / SyncManager / Retrofit / WS.  
+UI не вызывает API напрямую.
 
 ---
 
-## 8. Безопасность (архитектурный контур)
+## 7. Realtime
 
-- JWT (access + refresh) для пользователей; device token привязан к `devices.uuid`.
-- RBAC: kitchen не имеет endpoints меню/лояльности/создания заказов (серверная проверка).
-- QR содержит только random token, без ПДн.
-- Нет хранения банковских данных.
-- Audit log для: создание/отмена заказа, изменение меню/цен, бонусные операции, импорт.
-- Backup PostgreSQL на отдельный носитель (см. §15 спецификации).
+WebSocket ускоряет доставку; `server_events` + pull — источник восстановления.  
+Periodic pull обязателен при «тихом» обрыве WS.
+
+---
+
+## 8. Безопасность (контур)
+
+- Pairing code → device token; revoke.
+- RBAC: kitchen без меню/лояльности/создания заказов.
+- Аудит подтверждения оплаты.
+- QR без ПДн; нет банковских данных.
+- Backup PostgreSQL.
+
+Детали: `SECURITY.md`.
 
 ---
 
 ## 9. Расширяемость
 
-| Расширение | Как поддерживается |
-|------------|-------------------|
-| Новые кухонные станции | Запись в `kitchen_stations`, регистрация устройства с station |
-| Новые планшеты / кассы | `devices` + `order_sources`, без изменения OrderProcessing |
-| Новый источник заказов | Adapter → единый DTO → OrderProcessingService |
-| Платежи в будущем | `payment_status` уже отделён от cooking status |
+| Что | Как | MVP |
+|-----|-----|-----|
+| Новые станции / планшеты | данные + pairing | да |
+| Новый источник заказов | Adapter → CreateOrderCommand | только контракт |
+| EXTERNAL_DATABASE / Kiosk | адаптер (+ поля/таблицы при необходимости) | **нет** |
 
 ---
 
-## 10. Критерии архитектурного соответствия
+## 10. Соответствие
 
-Архитектура считается соответствующей спецификации, если:
+1. Нет пути «источник → кухня» в обход OrderProcessingService.  
+2. Четыре отдельных планшета на схеме и в развёртывании.  
+3. MVP не зависит от внешней БД и kiosk.  
+4. Offline-first + запрет offline redeem.  
+5. Снимки заказа не переписываются молча при sync.
 
-1. Нет прямого пути «касса → кухня» в обход OrderProcessingService.
-2. Нет offline-записи, минующей Room + SyncQueue.
-3. Повтор push/pull/WS с тем же UUID не меняет бизнес-состояние повторно.
-4. Изменение меню/акции не мутирует исторические order_items.
-5. Кухня видит только позиции своей станции.
-6. Система работоспособна в сценариях A/B/C из §2.3 спецификации.
-
-Подробности моделей — `DATABASE.md`, API — `API.md`, синхронизация — `SYNC.md`, план — `DEVELOPMENT_PLAN.md`.
+Связанные docs: `DATABASE.md`, `API.md`, `SYNC.md`, `ORDER_PROCESSING.md`, `SECURITY.md`, `DEVELOPMENT_PLAN.md`.
