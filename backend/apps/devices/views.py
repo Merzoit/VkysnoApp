@@ -16,6 +16,7 @@ from apps.devices.serializers import (
     HeartbeatSerializer,
     PairDeviceSerializer,
 )
+from apps.devices.throttling import DevicePairBurstThrottle, DevicePairRateThrottle
 
 
 class DeviceListView(ListAPIView):
@@ -48,6 +49,7 @@ class CreatePairingCodeView(APIView):
 class PairDeviceView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = [DevicePairBurstThrottle, DevicePairRateThrottle]
 
     def post(self, request):
         serializer = PairDeviceSerializer(data=request.data)

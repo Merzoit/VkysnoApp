@@ -141,6 +141,10 @@ CHANNEL_LAYERS = {
     }
 }
 
+# Device pairing limits (local POS LAN). Override via env without code changes.
+THROTTLE_DEVICE_PAIR = env("THROTTLE_DEVICE_PAIR", "30/hour")
+THROTTLE_DEVICE_PAIR_BURST = env("THROTTLE_DEVICE_PAIR_BURST", "5/min")
+
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
         "rest_framework_simplejwt.authentication.JWTAuthentication",
@@ -159,6 +163,10 @@ REST_FRAMEWORK = {
     "DEFAULT_VERSIONING_CLASS": "rest_framework.versioning.URLPathVersioning",
     "DEFAULT_VERSION": "v1",
     "ALLOWED_VERSIONS": ("v1",),
+    "DEFAULT_THROTTLE_RATES": {
+        "device_pair": THROTTLE_DEVICE_PAIR,
+        "device_pair_burst": THROTTLE_DEVICE_PAIR_BURST,
+    },
 }
 
 SIMPLE_JWT = {

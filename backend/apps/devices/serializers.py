@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -14,6 +15,10 @@ from apps.devices.models import (
     hash_secret,
 )
 from apps.kitchen.models import KitchenStation
+
+# Do not distinguish invalid / expired / used — reduces code enumeration signal.
+PAIRING_CODE_ERROR = "Invalid or unavailable pairing code."
+DEVICE_EXISTS_ERROR = "Device is already registered."
 
 
 class DeviceSerializer(serializers.ModelSerializer):
@@ -87,41 +92,41 @@ class PairDeviceSerializer(serializers.Serializer):
     app_version = serializers.CharField(required=False, allow_blank=True, max_length=64)
     meta = serializers.DictField(required=False)
 
-    def validate(self, attrs):
-        code_hash = hash_secret(attrs["code"].strip().upper())
-        try:
-            pairing = DevicePairingCode.objects.select_related(
-                "role", "kitchen_station"
-            ).get(code_hash=code_hash)
-        except DevicePairingCode.DoesNotExist as exc:
-            raise serializers.ValidationError({"code": "Invalid pairing code."}) from exc
-        if not pairing.is_usable:
-            raise serializers.ValidationError({"code": "Pairing code is expired, used, or revoked."})
-        attrs["pairing"] = pairing
-        return attrs
-
     def create(self, validated_data):
-        pairing: DevicePairingCode = validated_data["pairing"]
-        raw_token = generate_device_token()
-        device, _created = Device.objects.update_or_create(
-            id=validated_data["device_id"],
-            defaults={
-                "name": validated_data["name"],
-                "device_type": pairing.device_type,
-                "role": pairing.role,
-                "kitchen_station": pairing.kitchen_station,
-                "auth_token_hash": hash_secret(raw_token),
-                "token_revoked_at": None,
-                "is_active": True,
-                "app_version": validated_data.get("app_version") or "",
-                "meta": validated_data.get("meta") or {},
-            },
-        )
-        pairing.used_at = timezone.now()
-        pairing.used_by_device = device
-        pairing.save(update_fields=["used_at", "used_by_device"])
-        device._raw_token = raw_token  # noqa: SLF001
-        return device
+        code_hash = hash_secret(validated_data["code"].strip().upper())
+        device_id = validated_data["device_id"]
+
+        with transaction.atomic():
+            if Device.objects.select_for_update().filter(id=device_id).exists():
+                raise serializers.ValidationError({"device_id": DEVICE_EXISTS_ERROR})
+
+            try:
+                # Lock only pairing row — select_related on nullable FKs breaks FOR UPDATE on Postgres.
+                pairing = DevicePairingCode.objects.select_for_update().get(code_hash=code_hash)
+            except DevicePairingCode.DoesNotExist as exc:
+                raise serializers.ValidationError({"code": PAIRING_CODE_ERROR}) from exc
+
+            if not pairing.is_usable:
+                raise serializers.ValidationError({"code": PAIRING_CODE_ERROR})
+
+            raw_token = generate_device_token()
+            device = Device.objects.create(
+                id=device_id,
+                name=validated_data["name"],
+                device_type=pairing.device_type,
+                role_id=pairing.role_id,
+                kitchen_station_id=pairing.kitchen_station_id,
+                auth_token_hash=hash_secret(raw_token),
+                token_revoked_at=None,
+                is_active=True,
+                app_version=validated_data.get("app_version") or "",
+                meta=validated_data.get("meta") or {},
+            )
+            pairing.used_at = timezone.now()
+            pairing.used_by_device = device
+            pairing.save(update_fields=["used_at", "used_by_device"])
+            device._raw_token = raw_token  # noqa: SLF001
+            return device
 
 
 class HeartbeatSerializer(serializers.Serializer):

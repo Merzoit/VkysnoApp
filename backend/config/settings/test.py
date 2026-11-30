@@ -9,3 +9,12 @@ PASSWORD_HASHERS = [
 
 # Prefer dedicated test DB name when provided
 DATABASES["default"]["NAME"] = env("POSTGRES_TEST_DB", env("POSTGRES_DB", "vkysno"))  # noqa: F405
+
+# Tight pairing limits so throttle tests finish quickly.
+REST_FRAMEWORK = {
+    **REST_FRAMEWORK,  # noqa: F405
+    "DEFAULT_THROTTLE_RATES": {
+        "device_pair": "100/hour",
+        "device_pair_burst": "3/min",
+    },
+}

@@ -13,7 +13,7 @@
 
 ## Текущий статус
 
-**Этап 0–1 (в работе / готов к проверке):** фундамент Backend — Docker, PostgreSQL, Redis, Channels, пользователи/роли, devices + pairing, health API, тесты.
+**Этап 0–1 + hardening:** фундамент Backend — Docker, PostgreSQL, Redis, Channels, пользователи/роли, devices + pairing (atomic + throttle), health API, тесты.
 
 Спецификация: `PROJECT_SPEC.md` **v2.2**
 
@@ -39,6 +39,11 @@ docker compose exec web pytest
 Сервисы: `web` (ASGI/uvicorn) · `db` (Postgres) · `redis` (Channels).
 
 Данные Postgres и Redis сохраняются в Docker volumes.
+
+**Сеть:** Postgres и Redis публикуются только на `127.0.0.1` (недоступны планшетам в LAN).  
+API (`web`) слушает `0.0.0.0:8000` — доступен планшетам. Внутри Compose сервисы ходят друг к другу по именам `db` / `redis`.
+
+**Pairing:** `POST /api/v1/devices/pair/` ограничен throttle (`THROTTLE_DEVICE_PAIR`, `THROTTLE_DEVICE_PAIR_BURST` в `.env`).
 
 ### Полезные URL
 

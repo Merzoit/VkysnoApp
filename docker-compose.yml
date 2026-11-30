@@ -8,8 +8,10 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vkysno_dev_change_me}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    # Localhost only — not reachable from restaurant LAN tablets.
+    # Django reaches Postgres via the internal Docker network (service name: db).
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vkysno} -d ${POSTGRES_DB:-vkysno}"]
       interval: 5s
@@ -22,8 +24,9 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
+    # Localhost only — not reachable from restaurant LAN tablets.
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -44,6 +47,9 @@ services:
       REDIS_PORT: 6379
     volumes:
       - ./backend:/app
+      # Available inside container for security/config tests.
+      - ./docker-compose.yml:/app/docker-compose.yml:ro
+    # Published on all interfaces so Android tablets can reach the API on LAN.
     ports:
       - "${WEB_PORT:-8000}:8000"
     depends_on:
