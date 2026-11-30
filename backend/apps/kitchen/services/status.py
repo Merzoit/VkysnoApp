@@ -12,6 +12,7 @@ from apps.kitchen.exceptions import (
     KitchenStateError,
     KitchenValidationError,
 )
+from apps.kitchen.models import KitchenStatusIdempotencyReceipt
 from apps.orders.models import (
     CookingStatus,
     Order,
@@ -56,7 +57,6 @@ def recompute_cooking_status(item_statuses: list[str]) -> str:
     if statuses <= terminal and OrderItemStatus.READY in statuses:
         return CookingStatus.READY
 
-    # e.g. NEW + READY / NEW + CANCELLED: cooking has progressed for some lines
     if OrderItemStatus.NEW in statuses and statuses - {OrderItemStatus.NEW}:
         return CookingStatus.IN_PROGRESS
 
@@ -120,14 +120,14 @@ class KitchenStatusService:
             operation_id=operation_id, item_id=item_id, status=status
         )
 
-        existing_event = OrderEvent.objects.filter(operation_id=operation_id).first()
-        if existing_event is not None:
-            return self._resolve_operation_replay(existing_event, request_hash, station)
+        existing = KitchenStatusIdempotencyReceipt.objects.filter(
+            operation_id=operation_id
+        ).first()
+        if existing is not None:
+            return self._resolve_receipt(existing, request_hash, station)
 
         try:
             with transaction.atomic():
-                # Resolve ownership without lock, then lock Order → OrderItem
-                # (parent before child) to keep a stable lock order.
                 bare = (
                     OrderItem.objects.only("id", "order_id", "kitchen_station_snapshot_code")
                     .filter(pk=item_id)
@@ -142,73 +142,93 @@ class KitchenStatusService:
                 if item.kitchen_station_snapshot_code != station.code:
                     raise KitchenItemNotFoundError()
 
-                if item.status == status:
-                    # Idempotent same terminal/current status: no new event.
-                    return self._reload_item(item.pk)
+                # Re-check receipt under the transaction after locks (race window).
+                existing = (
+                    KitchenStatusIdempotencyReceipt.objects.select_for_update()
+                    .filter(operation_id=operation_id)
+                    .first()
+                )
+                if existing is not None:
+                    return self._resolve_receipt(existing, request_hash, station)
 
-                allowed = ALLOWED_TRANSITIONS.get(item.status, frozenset())
-                if status not in allowed:
-                    raise KitchenStateError(
-                        "Status transition is not allowed",
-                        details={"from": item.status, "to": status},
+                status_changed = False
+                previous = item.status
+
+                if item.status != status:
+                    allowed = ALLOWED_TRANSITIONS.get(item.status, frozenset())
+                    if status not in allowed:
+                        raise KitchenStateError(
+                            "Status transition is not allowed",
+                            details={"from": item.status, "to": status},
+                        )
+                    item.status = status
+                    item.save(update_fields=["status"])
+                    status_changed = True
+
+                    sibling_statuses = list(
+                        OrderItem.objects.filter(order_id=order.id).values_list(
+                            "status", flat=True
+                        )
+                    )
+                    new_cooking = recompute_cooking_status(sibling_statuses)
+                    if order.cooking_status != new_cooking:
+                        order.cooking_status = new_cooking
+                        order.save(update_fields=["cooking_status", "updated_at"])
+
+                    OrderEvent.objects.create(
+                        order=order,
+                        event_type=OrderEventType.ITEM_STATUS_CHANGED,
+                        operation_id=operation_id,
+                        request_hash=request_hash,
+                        payload={
+                            "item_id": str(item.id),
+                            "from_status": previous,
+                            "to_status": status,
+                            "station": station.code,
+                            "order_cooking_status": order.cooking_status,
+                        },
+                        actor_user=user,
+                        actor_device=device,
                     )
 
-                previous = item.status
-                item.status = status
-                item.save(update_fields=["status"])
-
-                sibling_statuses = list(
-                    OrderItem.objects.filter(order_id=order.id).values_list("status", flat=True)
-                )
-                new_cooking = recompute_cooking_status(sibling_statuses)
-                if order.cooking_status != new_cooking:
-                    order.cooking_status = new_cooking
-                    order.save(update_fields=["cooking_status", "updated_at"])
-
-                OrderEvent.objects.create(
-                    order=order,
-                    event_type=OrderEventType.ITEM_STATUS_CHANGED,
+                KitchenStatusIdempotencyReceipt.objects.create(
                     operation_id=operation_id,
                     request_hash=request_hash,
-                    payload={
-                        "item_id": str(item.id),
-                        "from_status": previous,
-                        "to_status": status,
-                        "station": station.code,
-                        "order_cooking_status": order.cooking_status,
-                    },
+                    order_item=item,
+                    target_status=status,
+                    status_changed=status_changed,
                     actor_user=user,
                     actor_device=device,
                 )
                 return self._reload_item(item.pk)
         except IntegrityError:
-            existing_event = OrderEvent.objects.filter(operation_id=operation_id).first()
-            if existing_event is None:
+            existing = KitchenStatusIdempotencyReceipt.objects.filter(
+                operation_id=operation_id
+            ).first()
+            if existing is None:
                 raise
-            return self._resolve_operation_replay(existing_event, request_hash, station)
+            return self._resolve_receipt(existing, request_hash, station)
 
-    def _resolve_operation_replay(
+    def _resolve_receipt(
         self,
-        event: OrderEvent,
+        receipt: KitchenStatusIdempotencyReceipt,
         request_hash: str,
         station,
     ) -> OrderItem:
-        stored = event.request_hash or ""
+        stored = receipt.request_hash or ""
         if not stored or stored != request_hash:
             raise KitchenIdempotencyConflictError(
                 details={
-                    "operation_id": str(event.operation_id),
+                    "operation_id": str(receipt.operation_id),
                     "reason": "missing_or_mismatched_request_hash",
                 }
             )
-        item_id = (event.payload or {}).get("item_id")
-        if not item_id:
-            raise KitchenIdempotencyConflictError(
-                details={"operation_id": str(event.operation_id), "reason": "missing_item_id"}
-            )
         item = (
             OrderItem.objects.select_related("order")
-            .filter(pk=item_id, kitchen_station_snapshot_code=station.code)
+            .filter(
+                pk=receipt.order_item_id,
+                kitchen_station_snapshot_code=station.code,
+            )
             .first()
         )
         if item is None:

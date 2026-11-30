@@ -347,6 +347,68 @@ def test_ready_to_preparing_rejected(kitchen_hot, mixed_order):
 
 
 @pytest.mark.django_db
+def test_noop_receipt_blocks_operation_reuse(kitchen_hot, kitchen_cold, mixed_order):
+    from apps.kitchen.exceptions import KitchenIdempotencyConflictError
+    from apps.kitchen.models import KitchenStatusIdempotencyReceipt
+    from apps.kitchen.services.status import KitchenStatusService
+
+    item = OrderItem.objects.get(order=mixed_order, kitchen_station_snapshot_code="HOT")
+    other = OrderItem.objects.get(order=mixed_order, kitchen_station_snapshot_code="COLD")
+
+    op_a = str(uuid.uuid4())
+    assert (
+        kitchen_hot.post(
+            f"/api/v1/kitchen/items/{item.id}/status/",
+            {"status": "PREPARING", "operation_id": op_a},
+            format="json",
+        ).status_code
+        == 200
+    )
+    events_after_a = OrderEvent.objects.filter(
+        event_type=OrderEventType.ITEM_STATUS_CHANGED
+    ).count()
+
+    op_b = str(uuid.uuid4())
+    noop = kitchen_hot.post(
+        f"/api/v1/kitchen/items/{item.id}/status/",
+        {"status": "PREPARING", "operation_id": op_b},
+        format="json",
+    )
+    assert noop.status_code == 200
+    assert (
+        OrderEvent.objects.filter(event_type=OrderEventType.ITEM_STATUS_CHANGED).count()
+        == events_after_a
+    )
+    receipt_b = KitchenStatusIdempotencyReceipt.objects.get(operation_id=op_b)
+    assert receipt_b.status_changed is False
+    assert receipt_b.order_item_id == item.id
+
+    conflict_ready = kitchen_hot.post(
+        f"/api/v1/kitchen/items/{item.id}/status/",
+        {"status": "READY", "operation_id": op_b},
+        format="json",
+    )
+    assert conflict_ready.status_code == 409
+    assert conflict_ready.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+    with pytest.raises(KitchenIdempotencyConflictError):
+        KitchenStatusService().update_status(
+            other.id,
+            status="PREPARING",
+            operation_id=uuid.UUID(op_b),
+            user=kitchen_cold.user,
+            device=kitchen_cold.device,
+        )
+
+    item.refresh_from_db()
+    assert item.status == OrderItemStatus.PREPARING
+    assert (
+        OrderEvent.objects.filter(event_type=OrderEventType.ITEM_STATUS_CHANGED).count()
+        == events_after_a
+    )
+
+
+@pytest.mark.django_db
 def test_same_status_replay_no_duplicate_event(kitchen_hot, mixed_order):
     item = OrderItem.objects.get(order=mixed_order, kitchen_station_snapshot_code="HOT")
     op = str(uuid.uuid4())
@@ -577,3 +639,77 @@ def test_concurrent_status_update_consistent(catalog, stations):
     )
     order.refresh_from_db()
     assert order.cooking_status == CookingStatus.IN_PROGRESS
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_noop_same_operation_id(catalog, stations):
+    from apps.kitchen.models import KitchenStatusIdempotencyReceipt
+    from apps.kitchen.services.status import KitchenStatusService
+
+    role_op, _ = Role.objects.get_or_create(
+        code=RoleCode.OPERATOR, defaults={"name": "Operator"}
+    )
+    role_k, _ = Role.objects.get_or_create(
+        code=RoleCode.KITCHEN, defaults={"name": "Kitchen"}
+    )
+    op_user = User.objects.create_user(username="n-op", password="x", role=role_op)
+    op_device = Device.objects.create(
+        name="n-op-dev",
+        device_type=DeviceType.OPERATOR,
+        role=role_op,
+        auth_token_hash=hash_secret("n-op"),
+    )
+    order = _create_multi_station_order(op_user, op_device, catalog)
+    item = OrderItem.objects.get(order=order, kitchen_station_snapshot_code="HOT")
+    kit_user = User.objects.create_user(username="n-kit", password="x", role=role_k)
+    kit_device = Device.objects.create(
+        name="n-kit-dev",
+        device_type=DeviceType.KITCHEN,
+        role=role_k,
+        auth_token_hash=hash_secret("n-kit"),
+        kitchen_station=stations["HOT"],
+    )
+
+    # First transition to PREPARING
+    KitchenStatusService().update_status(
+        item.id,
+        status=OrderItemStatus.PREPARING,
+        operation_id=uuid.uuid4(),
+        user=kit_user,
+        device=kit_device,
+    )
+    events_before = OrderEvent.objects.filter(
+        event_type=OrderEventType.ITEM_STATUS_CHANGED
+    ).count()
+    op_noop = uuid.uuid4()
+    results = []
+    errors = []
+
+    def worker():
+        connection.close()
+        try:
+            KitchenStatusService().update_status(
+                item.id,
+                status=OrderItemStatus.PREPARING,
+                operation_id=op_noop,
+                user=kit_user,
+                device=kit_device,
+            )
+            results.append("ok")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(worker) for _ in range(5)]
+        for f in futures:
+            f.result()
+
+    assert not errors, errors
+    assert len(results) == 5
+    assert KitchenStatusIdempotencyReceipt.objects.filter(operation_id=op_noop).count() == 1
+    assert (
+        OrderEvent.objects.filter(event_type=OrderEventType.ITEM_STATUS_CHANGED).count()
+        == events_before
+    )

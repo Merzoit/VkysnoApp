@@ -321,7 +321,9 @@ READY / CANCELLED — terminal
 ```
 
 `POST .../status/` body: `{ "status", "operation_id" }`.  
-Идемпотентность по `operation_id` + hash; повтор того же статуса без нового события; чужая станция → 404.
+Идемпотентность через `KitchenStatusIdempotencyReceipt` (`operation_id` unique + `request_hash`):  
+включая no-op, когда статус уже целевой (receipt без нового `ITEM_STATUS_CHANGED`).  
+Reuse `operation_id` с другим `item_id`/`status` → `409 IDEMPOTENCY_CONFLICT`. Чужая станция → 404.
 
 ### Order cooking_status aggregate
 

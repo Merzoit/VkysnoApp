@@ -236,7 +236,9 @@ server_events, system_settings, audit_logs, loyalty_settings
 
 Типы: `ORDER_CREATED`, `ITEM_STATUS_CHANGED`, `ORDER_CANCELLED`, `PAYMENT_CONFIRMED`, …  
 
-Поля идемпотентности kitchen/status ops: `operation_id` (UUID unique null), `request_hash`.
+`OrderEvent.operation_id` / `request_hash` — для реальных `ITEM_STATUS_CHANGED`.
+
+Отдельная таблица `kitchen_status_idempotency_receipts`: unique `operation_id`, `request_hash`, FK `order_item`, `target_status`, `status_changed` — покрывает и no-op status requests.
 
 Статус cooking заказа пересчитывается из статусов items.
 
