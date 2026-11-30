@@ -525,6 +525,46 @@ def test_incoming_rate_limit_ping_and_unknown(stations):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_rate_limit_closes_after_consecutive_violations(stations):
+    """
+    After the inbound window is full, consecutive rate-limit hits close with 4429.
+
+    time.monotonic is frozen so the sliding window cannot expire mid-test.
+    """
+    from apps.kitchen.realtime import events as rt_events
+
+    device = _kitchen_device(stations)
+    frozen_now = 10_000.0
+
+    async def scenario():
+        with patch(
+            "apps.kitchen.realtime.consumers.time.monotonic",
+            return_value=frozen_now,
+        ):
+            communicator, connected = await _connect(device)
+            assert connected
+            await communicator.receive_json_from()  # connection.ready
+
+            for _ in range(rt_events.INCOMING_RATE_LIMIT_COUNT):
+                await communicator.send_json_to({"type": "ping"})
+                msg = await communicator.receive_json_from()
+                assert msg["type"] == TYPE_PONG
+
+            for _ in range(rt_events.INCOMING_RATE_LIMIT_CLOSE_AFTER - 1):
+                await communicator.send_json_to({"type": "ping"})
+                msg = await communicator.receive_json_from()
+                assert msg["type"] == TYPE_ERROR
+                assert msg["data"]["code"] == "rate_limited"
+
+            await communicator.send_json_to({"type": "ping"})
+            close_event = await asyncio.wait_for(communicator.receive_output(), timeout=2)
+            assert close_event["type"] == "websocket.close"
+            assert close_event["code"] == 4429
+
+    _run(scenario())
+
+
+@pytest.mark.django_db(transaction=True)
 def test_websocket_receives_status_event(catalog, stations):
     from channels.db import database_sync_to_async
 
