@@ -41,7 +41,8 @@ class NetworkErrorMapper @Inject constructor(
                 message = domain?.message ?: extractMessage(raw) ?: "Конфликт запроса (409)",
             )
             400 -> AppError.Validation(
-                domain?.message ?: extractMessage(raw) ?: "Некорректный запрос (400)",
+                message = domain?.message ?: extractMessage(raw) ?: "Некорректный запрос (400)",
+                code = domain?.code,
             )
             404 -> AppError.Server(404, domain?.message ?: extractMessage(raw) ?: "Не найдено (404)")
             in 500..599 -> AppError.Server(code, domain?.message ?: extractMessage(raw) ?: "Ошибка сервера ($code)")

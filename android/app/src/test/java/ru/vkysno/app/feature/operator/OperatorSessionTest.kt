@@ -177,4 +177,51 @@ class OperatorSessionTest {
         session.beginCheckoutIfNeeded()
         assertNull(session.beginPaymentIfNeeded("CASH_EXTERNAL", ""))
     }
+
+    @Test
+    fun `abortCreateKeepCart unlocks cart and preserves lines`() {
+        val session = OperatorSession()
+        session.addProduct(product(price = 15000))
+        val first = session.beginCheckoutIfNeeded()!!
+        assertTrue(session.isCartLocked())
+        session.abortCreateKeepCart()
+        assertFalse(session.isCartLocked())
+        assertNull(session.pending.value)
+        assertEquals(1, session.cart.value.lines.size)
+        assertEquals(15000L, session.cart.value.totalKopecks)
+
+        val next = session.beginCheckoutIfNeeded()!!
+        assertNotEquals(first.createOperationId, next.createOperationId)
+        assertNotEquals(first.orderId, next.orderId)
+        assertNotNull(next.clientCreatedAt)
+    }
+
+    @Test
+    fun `clearPaymentDraft keeps created order and allows new payment ids`() {
+        val session = OperatorSession()
+        session.addProduct(product())
+        val checkout = session.beginCheckoutIfNeeded()!!
+        session.markCreateSuccess(unpaid(checkout.orderId))
+        val pay1 = session.beginPaymentIfNeeded("CASH_EXTERNAL", "ref-1")!!
+        session.clearPaymentDraft()
+
+        assertNotNull(session.pending.value?.createdOrder)
+        assertNull(session.pending.value?.paymentOperationId)
+        assertTrue(session.canEditPaymentFields())
+
+        val pay2 = session.beginPaymentIfNeeded("CARD_EXTERNAL", "ref-2")!!
+        assertNotEquals(pay1.paymentOperationId, pay2.paymentOperationId)
+        assertEquals("CARD_EXTERNAL", pay2.paymentMethod)
+        assertEquals("ref-2", pay2.paymentReference)
+    }
+
+    @Test
+    fun `idempotency conflict flags do not clear pending`() {
+        val session = OperatorSession()
+        session.addProduct(product())
+        val first = session.beginCheckoutIfNeeded()!!
+        session.markCreateIdempotencyConflict()
+        assertTrue(session.pending.value!!.createIdempotencyConflict)
+        assertEquals(first.createOperationId, session.beginCheckoutIfNeeded()!!.createOperationId)
+    }
 }

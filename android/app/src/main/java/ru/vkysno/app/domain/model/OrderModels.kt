@@ -52,11 +52,13 @@ data class PendingOrderOperation(
     val previewTotalKopecks: Long,
     val createdOrder: OrderSummary? = null,
     val unknownCreateResult: Boolean = false,
+    val createIdempotencyConflict: Boolean = false,
     val paymentOperationId: String? = null,
     val paidAt: String? = null,
     val paymentMethod: String? = null,
     val paymentReference: String? = null,
     val unknownPaymentResult: Boolean = false,
+    val paymentIdempotencyConflict: Boolean = false,
 ) {
     val isCreateStarted: Boolean get() = true
     val isOrderCreated: Boolean get() = createdOrder != null

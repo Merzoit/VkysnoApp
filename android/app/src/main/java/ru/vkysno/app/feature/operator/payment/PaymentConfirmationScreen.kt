@@ -53,22 +53,36 @@ fun PaymentConfirmationScreen(
                 "Сначала создайте заказ. Подтверждение оплаты — отдельный шаг после ответа сервера.",
                 style = MaterialTheme.typography.bodyMedium,
             )
-            if (state.unknownCreateResult) {
-                Text(
-                    "Предыдущий запрос создания мог выполниться на сервере. " +
-                        "Повтор отправит тот же payload (тот же operation_id и client_created_at).",
+            when (state.createRecovery) {
+                RecoveryUiKind.UnknownOutcome -> Text(
+                    "Результат неизвестен: предыдущий запрос мог выполниться на сервере. " +
+                        "Доступен только повтор того же payload.",
                     color = MaterialTheme.colorScheme.error,
                 )
+                RecoveryUiKind.IdempotencyConflict -> Text(
+                    "Конфликт идемпотентности. Операция сохранена. " +
+                        "Не создавайте новую операцию — требуется разбирательство.",
+                    color = MaterialTheme.colorScheme.error,
+                )
+                RecoveryUiKind.FinalFailure -> Text(
+                    "Заказ не создан. Корзина разблокирована: обновите меню при необходимости " +
+                        "и оформите заказ заново.",
+                    color = MaterialTheme.colorScheme.error,
+                )
+                RecoveryUiKind.None -> Unit
             }
             Button(
                 onClick = viewModel::createOrder,
-                enabled = !state.isBusy,
+                enabled = state.canCreateOrder,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
                     when {
                         state.isCreating -> "Создание…"
-                        state.unknownCreateResult -> "Повторить создание заказа"
+                        state.createRecovery == RecoveryUiKind.UnknownOutcome ->
+                            "Повторить создание заказа"
+                        state.createRecovery == RecoveryUiKind.FinalFailure ->
+                            "Создать заказ заново"
                         else -> "Создать заказ"
                     },
                 )
@@ -97,6 +111,25 @@ fun PaymentConfirmationScreen(
                 style = MaterialTheme.typography.bodyMedium,
             )
 
+            when (state.paymentRecovery) {
+                RecoveryUiKind.UnknownOutcome -> Text(
+                    "Результат оплаты неизвестен. Повтор использует тот же operation_id, " +
+                        "paid_at, method и reference.",
+                    color = MaterialTheme.colorScheme.error,
+                )
+                RecoveryUiKind.IdempotencyConflict -> Text(
+                    "Конфликт идемпотентности оплаты. Черновик оплаты сохранён. " +
+                        "Не создавайте новую payment-операцию — требуется разбирательство.",
+                    color = MaterialTheme.colorScheme.error,
+                )
+                RecoveryUiKind.FinalFailure -> Text(
+                    "Оплата не подтверждена. Можно изменить способ оплаты и повторить " +
+                        "(будет новый payment_operation_id).",
+                    color = MaterialTheme.colorScheme.error,
+                )
+                RecoveryUiKind.None -> Unit
+            }
+
             OutlinedTextField(
                 value = state.paymentMethod,
                 onValueChange = viewModel::onPaymentMethodChange,
@@ -119,17 +152,10 @@ fun PaymentConfirmationScreen(
                 Checkbox(
                     checked = state.paymentConfirmedCheckbox,
                     onCheckedChange = viewModel::onConfirmedChange,
-                    enabled = !state.isBusy,
+                    enabled = !state.isBusy &&
+                        state.paymentRecovery != RecoveryUiKind.IdempotencyConflict,
                 )
                 Text("Подтверждаю, что заказ уже оплачен")
-            }
-
-            if (state.unknownPaymentResult) {
-                Text(
-                    "Предыдущий запрос оплаты мог выполниться на сервере. " +
-                        "Повтор использует тот же operation_id, paid_at, method и reference.",
-                    color = MaterialTheme.colorScheme.error,
-                )
             }
 
             Button(
@@ -140,7 +166,10 @@ fun PaymentConfirmationScreen(
                 Text(
                     when {
                         state.isConfirmingPayment -> "Подтверждение…"
-                        state.unknownPaymentResult -> "Повторить подтверждение оплаты"
+                        state.paymentRecovery == RecoveryUiKind.UnknownOutcome ->
+                            "Повторить подтверждение оплаты"
+                        state.paymentRecovery == RecoveryUiKind.FinalFailure ->
+                            "Подтвердить оплату заново"
                         else -> "Подтвердить оплату"
                     },
                 )
@@ -153,7 +182,9 @@ fun PaymentConfirmationScreen(
         }
         TextButton(
             onClick = onBack,
-            enabled = !state.isBusy,
+            enabled = !state.isBusy &&
+                state.createRecovery != RecoveryUiKind.IdempotencyConflict &&
+                state.paymentRecovery != RecoveryUiKind.IdempotencyConflict,
         ) {
             Text("Назад к корзине")
         }

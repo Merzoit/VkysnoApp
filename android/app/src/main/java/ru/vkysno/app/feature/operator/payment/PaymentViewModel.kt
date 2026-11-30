@@ -10,12 +10,20 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import ru.vkysno.app.domain.model.AppError
 import ru.vkysno.app.domain.model.OrderSummary
+import ru.vkysno.app.domain.operator.CheckoutErrorClassifier
+import ru.vkysno.app.domain.operator.OperationErrorKind
 import ru.vkysno.app.domain.repository.OrderRepository
 import ru.vkysno.app.domain.repository.Result
 import ru.vkysno.app.feature.operator.OperatorSession
 import javax.inject.Inject
+
+enum class RecoveryUiKind {
+    None,
+    FinalFailure,
+    UnknownOutcome,
+    IdempotencyConflict,
+}
 
 data class PaymentUiState(
     val previewTotalKopecks: Long = 0,
@@ -30,12 +38,19 @@ data class PaymentUiState(
     val isCreating: Boolean = false,
     val isConfirmingPayment: Boolean = false,
     val errorMessage: String? = null,
-    val unknownCreateResult: Boolean = false,
-    val unknownPaymentResult: Boolean = false,
+    val createRecovery: RecoveryUiKind = RecoveryUiKind.None,
+    val paymentRecovery: RecoveryUiKind = RecoveryUiKind.None,
     val completedOrder: OrderSummary? = null,
 ) {
     val isBusy: Boolean get() = isCreating || isConfirmingPayment
-    val canConfirmPayment: Boolean get() = orderCreated && !isBusy
+    val unknownCreateResult: Boolean get() = createRecovery == RecoveryUiKind.UnknownOutcome
+    val unknownPaymentResult: Boolean get() = paymentRecovery == RecoveryUiKind.UnknownOutcome
+    val canCreateOrder: Boolean
+        get() = !orderCreated && !isBusy && createRecovery != RecoveryUiKind.IdempotencyConflict
+    val canConfirmPayment: Boolean
+        get() = orderCreated &&
+            !isBusy &&
+            paymentRecovery != RecoveryUiKind.IdempotencyConflict
 }
 
 @HiltViewModel
@@ -53,6 +68,16 @@ class PaymentViewModel @Inject constructor(
     ) { cart, pending, loc ->
         val frozenPreview = pending?.previewTotalKopecks ?: cart.totalKopecks
         val created = pending?.createdOrder
+        val createRecovery = when {
+            pending?.createIdempotencyConflict == true -> RecoveryUiKind.IdempotencyConflict
+            pending?.unknownCreateResult == true -> RecoveryUiKind.UnknownOutcome
+            else -> loc.createRecovery
+        }
+        val paymentRecovery = when {
+            pending?.paymentIdempotencyConflict == true -> RecoveryUiKind.IdempotencyConflict
+            pending?.unknownPaymentResult == true -> RecoveryUiKind.UnknownOutcome
+            else -> loc.paymentRecovery
+        }
         PaymentUiState(
             previewTotalKopecks = frozenPreview,
             serverTotalKopecks = created?.totalKopecks,
@@ -66,8 +91,8 @@ class PaymentViewModel @Inject constructor(
             isCreating = loc.isCreating,
             isConfirmingPayment = loc.isConfirmingPayment,
             errorMessage = loc.errorMessage,
-            unknownCreateResult = pending?.unknownCreateResult == true || loc.unknownCreateResult,
-            unknownPaymentResult = pending?.unknownPaymentResult == true || loc.unknownPaymentResult,
+            createRecovery = createRecovery,
+            paymentRecovery = paymentRecovery,
             completedOrder = loc.completedOrder,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PaymentUiState())
@@ -89,9 +114,14 @@ class PaymentViewModel @Inject constructor(
     /** First user action: create order only. Does not call confirm-payment. */
     fun createOrder() {
         if (state.value.orderCreated) return
+        if (state.value.createRecovery == RecoveryUiKind.IdempotencyConflict) return
         viewModelScope.launch {
             local.update {
-                it.copy(isCreating = true, errorMessage = null, unknownCreateResult = false)
+                it.copy(
+                    isCreating = true,
+                    errorMessage = null,
+                    createRecovery = RecoveryUiKind.None,
+                )
             }
             val pending = operatorSession.beginCheckoutIfNeeded()
             if (pending == null) {
@@ -107,31 +137,12 @@ class PaymentViewModel @Inject constructor(
                     local.update {
                         it.copy(
                             isCreating = false,
-                            unknownCreateResult = false,
+                            createRecovery = RecoveryUiKind.None,
                             errorMessage = null,
                         )
                     }
                 }
-                is Result.Failure -> {
-                    if (created.error is AppError.Network || created.error is AppError.Timeout) {
-                        operatorSession.markCreateUnknown()
-                        local.update {
-                            it.copy(
-                                isCreating = false,
-                                unknownCreateResult = true,
-                                errorMessage = "Результат создания заказа неизвестен. " +
-                                    "Повторите тот же запрос без смены операции.",
-                            )
-                        }
-                    } else {
-                        local.update {
-                            it.copy(
-                                isCreating = false,
-                                errorMessage = created.error.toUserMessage(),
-                            )
-                        }
-                    }
-                }
+                is Result.Failure -> handleCreateFailure(created.error)
             }
         }
     }
@@ -146,6 +157,7 @@ class PaymentViewModel @Inject constructor(
             local.update { it.copy(errorMessage = "Сначала создайте заказ") }
             return
         }
+        if (ui.paymentRecovery == RecoveryUiKind.IdempotencyConflict) return
         if (!ui.paymentConfirmedCheckbox) {
             local.update {
                 it.copy(errorMessage = "Подтвердите, что заказ уже оплачен")
@@ -159,7 +171,11 @@ class PaymentViewModel @Inject constructor(
         }
         viewModelScope.launch {
             local.update {
-                it.copy(isConfirmingPayment = true, errorMessage = null, unknownPaymentResult = false)
+                it.copy(
+                    isConfirmingPayment = true,
+                    errorMessage = null,
+                    paymentRecovery = RecoveryUiKind.None,
+                )
             }
             val pending = operatorSession.beginPaymentIfNeeded(
                 paymentMethod = method,
@@ -182,29 +198,99 @@ class PaymentViewModel @Inject constructor(
                         it.copy(
                             isConfirmingPayment = false,
                             completedOrder = paid.data,
-                            unknownPaymentResult = false,
+                            paymentRecovery = RecoveryUiKind.None,
                         )
                     }
                 }
-                is Result.Failure -> {
-                    if (paid.error is AppError.Network || paid.error is AppError.Timeout) {
-                        operatorSession.markPaymentUnknown()
-                        local.update {
-                            it.copy(
-                                isConfirmingPayment = false,
-                                unknownPaymentResult = true,
-                                errorMessage = "Результат подтверждения оплаты неизвестен. " +
-                                    "Повторите тот же запрос.",
-                            )
-                        }
-                    } else {
-                        local.update {
-                            it.copy(
-                                isConfirmingPayment = false,
-                                errorMessage = paid.error.toUserMessage(),
-                            )
-                        }
-                    }
+                is Result.Failure -> handlePaymentFailure(paid.error)
+            }
+        }
+    }
+
+    private fun handleCreateFailure(error: ru.vkysno.app.domain.model.AppError) {
+        val kind = CheckoutErrorClassifier.classifyCreate(error)
+        val message = CheckoutErrorClassifier.userMessage(
+            kind,
+            error,
+            CheckoutErrorClassifier.Phase.Create,
+        )
+        when (kind) {
+            OperationErrorKind.FinalFailure -> {
+                operatorSession.abortCreateKeepCart()
+                local.update {
+                    it.copy(
+                        isCreating = false,
+                        createRecovery = RecoveryUiKind.FinalFailure,
+                        errorMessage = message,
+                    )
+                }
+            }
+            OperationErrorKind.UnknownOutcome -> {
+                operatorSession.markCreateUnknown()
+                local.update {
+                    it.copy(
+                        isCreating = false,
+                        createRecovery = RecoveryUiKind.UnknownOutcome,
+                        errorMessage = message,
+                    )
+                }
+            }
+            OperationErrorKind.IdempotencyConflict -> {
+                operatorSession.markCreateIdempotencyConflict()
+                local.update {
+                    it.copy(
+                        isCreating = false,
+                        createRecovery = RecoveryUiKind.IdempotencyConflict,
+                        errorMessage = message,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handlePaymentFailure(error: ru.vkysno.app.domain.model.AppError) {
+        val kind = CheckoutErrorClassifier.classifyPayment(error)
+        val message = CheckoutErrorClassifier.userMessage(
+            kind,
+            error,
+            CheckoutErrorClassifier.Phase.Payment,
+        )
+        when (kind) {
+            OperationErrorKind.FinalFailure -> {
+                val lastMethod = operatorSession.pending.value?.paymentMethod
+                    ?: local.value.paymentMethod
+                val lastReference = operatorSession.pending.value?.paymentReference
+                    ?: local.value.paymentReference
+                operatorSession.clearPaymentDraft()
+                local.update {
+                    it.copy(
+                        isConfirmingPayment = false,
+                        paymentRecovery = RecoveryUiKind.FinalFailure,
+                        errorMessage = message,
+                        // Keep last values editable so the operator can correct them.
+                        paymentMethod = lastMethod,
+                        paymentReference = lastReference,
+                    )
+                }
+            }
+            OperationErrorKind.UnknownOutcome -> {
+                operatorSession.markPaymentUnknown()
+                local.update {
+                    it.copy(
+                        isConfirmingPayment = false,
+                        paymentRecovery = RecoveryUiKind.UnknownOutcome,
+                        errorMessage = message,
+                    )
+                }
+            }
+            OperationErrorKind.IdempotencyConflict -> {
+                operatorSession.markPaymentIdempotencyConflict()
+                local.update {
+                    it.copy(
+                        isConfirmingPayment = false,
+                        paymentRecovery = RecoveryUiKind.IdempotencyConflict,
+                        errorMessage = message,
+                    )
                 }
             }
         }
@@ -217,8 +303,8 @@ class PaymentViewModel @Inject constructor(
         val isCreating: Boolean = false,
         val isConfirmingPayment: Boolean = false,
         val errorMessage: String? = null,
-        val unknownCreateResult: Boolean = false,
-        val unknownPaymentResult: Boolean = false,
+        val createRecovery: RecoveryUiKind = RecoveryUiKind.None,
+        val paymentRecovery: RecoveryUiKind = RecoveryUiKind.None,
         val completedOrder: OrderSummary? = null,
     )
 }

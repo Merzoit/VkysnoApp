@@ -13,7 +13,7 @@ sealed class AppError {
     data class RegistrationClearFailed(val details: String) : AppError()
     data class InsecureServerUrl(val message: String) : AppError()
     data class Conflict(val code: String, val message: String) : AppError()
-    data class Validation(val message: String) : AppError()
+    data class Validation(val message: String, val code: String? = null) : AppError()
     data object LoginFailed : AppError()
     data object OperatorAccessDenied : AppError()
     data class Server(val httpCode: Int, val message: String) : AppError()

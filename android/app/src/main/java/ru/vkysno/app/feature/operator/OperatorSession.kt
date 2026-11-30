@@ -92,7 +92,26 @@ class OperatorSession @Inject constructor() {
     }
 
     fun markCreateUnknown() {
-        _pending.update { it?.copy(unknownCreateResult = true) }
+        _pending.update {
+            it?.copy(unknownCreateResult = true, createIdempotencyConflict = false)
+        }
+    }
+
+    fun markCreateIdempotencyConflict() {
+        _pending.update {
+            it?.copy(createIdempotencyConflict = true, unknownCreateResult = false)
+        }
+    }
+
+    /**
+     * Final create failure: drop pending operation, keep cart contents, unlock editing.
+     * Next beginCheckoutIfNeeded() mints new UUIDs and timestamps.
+     */
+    fun abortCreateKeepCart() {
+        val pending = _pending.value ?: return
+        if (pending.createdOrder != null) return
+        _cart.value = freezeCart(pending.frozenCart)
+        _pending.value = null
     }
 
     fun markCreateSuccess(order: OrderSummary) {
@@ -101,6 +120,7 @@ class OperatorSession @Inject constructor() {
                 orderId = order.id,
                 createdOrder = order,
                 unknownCreateResult = false,
+                createIdempotencyConflict = false,
             )
         }
         _lastResult.value = order
@@ -124,13 +144,40 @@ class OperatorSession @Inject constructor() {
             paidAt = Instant.now().toString(),
             paymentMethod = paymentMethod,
             paymentReference = paymentReference,
+            paymentIdempotencyConflict = false,
         )
         _pending.value = started
         return started
     }
 
     fun markPaymentUnknown() {
-        _pending.update { it?.copy(unknownPaymentResult = true) }
+        _pending.update {
+            it?.copy(unknownPaymentResult = true, paymentIdempotencyConflict = false)
+        }
+    }
+
+    fun markPaymentIdempotencyConflict() {
+        _pending.update {
+            it?.copy(paymentIdempotencyConflict = true, unknownPaymentResult = false)
+        }
+    }
+
+    /**
+     * Final payment failure: clear frozen payment draft, keep created OrderSummary.
+     * Next beginPaymentIfNeeded() mints new payment_operation_id and paid_at.
+     */
+    fun clearPaymentDraft() {
+        _pending.update { current ->
+            if (current?.createdOrder == null) return@update current
+            current.copy(
+                paymentOperationId = null,
+                paidAt = null,
+                paymentMethod = null,
+                paymentReference = null,
+                unknownPaymentResult = false,
+                paymentIdempotencyConflict = false,
+            )
+        }
     }
 
     fun markPaymentSuccess(order: OrderSummary) {
