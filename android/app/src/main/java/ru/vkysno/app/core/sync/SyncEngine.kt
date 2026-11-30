@@ -1,8 +1,11 @@
 package ru.vkysno.app.core.sync
 
+import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import ru.vkysno.app.core.database.LocalOrderDao
 import ru.vkysno.app.core.database.LocalOrderSyncStatus
 import ru.vkysno.app.core.database.OutboxDao
@@ -11,6 +14,7 @@ import ru.vkysno.app.core.database.OutboxOperationType
 import ru.vkysno.app.core.database.OutboxStatus
 import ru.vkysno.app.core.database.SyncStateDao
 import ru.vkysno.app.core.database.SyncStateEntity
+import ru.vkysno.app.core.database.VkysnoDatabase
 import ru.vkysno.app.data.remote.dto.OrderDto
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -21,14 +25,12 @@ import javax.inject.Singleton
  * Sole Outbox push engine for this Android process.
  *
  * - Process-wide [mutex] held from claim through HTTP + Room persist.
- * - Sequential sends only (including independent ops).
- * - Retries keep operationId + payload + payloadHash.
- * - Stale IN_PROGRESS recovery runs under the same mutex before first send in a process.
- *
- * WorkManager / connectivity / UI enqueue are out of scope for stage 6.3.
+ * - Outbox + LocalOrder mirrors persist in one Room transaction.
+ * - Cancellation during/after HTTP persists UNKNOWN_RESULT under [NonCancellable].
  */
 @Singleton
 class SyncEngine @Inject constructor(
+    private val database: VkysnoDatabase,
     private val outboxDao: OutboxDao,
     private val localOrderDao: LocalOrderDao,
     private val syncStateDao: SyncStateDao,
@@ -83,32 +85,35 @@ class SyncEngine @Inject constructor(
                     val attempt = try {
                         httpSender.send(claimed, tick)
                     } catch (e: CancellationException) {
-                        // Leave reclaimable without minting a new operation id.
-                        persistDisposition(
-                            claimed,
-                            OutboxSendDisposition.UnknownResult(
-                                retryCount = claimed.retryCount,
-                                nextRetryAtEpochMs = tick,
-                                lastError = "CANCELLED",
-                            ),
-                            orderDto = null,
-                            nowEpochMs = tick,
-                        )
+                        withContext(NonCancellable) {
+                            persistDispositionSafely(
+                                claimed = claimed,
+                                disposition = OutboxSendDisposition.UnknownResult(
+                                    retryCount = claimed.retryCount,
+                                    nextRetryAtEpochMs = tick,
+                                    lastError = "CANCELLED",
+                                ),
+                                orderDto = null,
+                                nowEpochMs = tick,
+                            )
+                        }
                         result = result.copy(stoppedReason = SyncResult.StopReason.Cancelled)
                         throw e
                     }
 
-                    persistDisposition(
-                        claimed,
-                        attempt.disposition,
-                        orderDto = attempt.orderDto,
-                        nowEpochMs = tick,
-                    )
-                    result = result.accumulate(attempt.disposition)
+                    val persistedDisposition = withContext(NonCancellable) {
+                        persistDispositionSafely(
+                            claimed = claimed,
+                            disposition = attempt.disposition,
+                            orderDto = attempt.orderDto,
+                            nowEpochMs = tick,
+                        )
+                    }
+                    result = result.accumulate(persistedDisposition)
 
-                    if (attempt.disposition.stopFlush) {
+                    if (persistedDisposition.stopFlush) {
                         result = result.copy(stoppedReason = SyncResult.StopReason.AuthFailure)
-                        syncStateDao.setLastSyncError(attempt.disposition.toOutboxStatus().name)
+                        syncStateDao.setLastSyncError(persistedDisposition.toOutboxStatus().name)
                         return@withLock result
                     }
 
@@ -140,11 +145,69 @@ class SyncEngine @Inject constructor(
         }
     }
 
-    private suspend fun persistDisposition(
+    /**
+     * Atomically updates Outbox + LocalOrder mirror.
+     * On missing LocalOrder when a mirror update is required, rolls back and stores UNKNOWN_RESULT.
+     */
+    private suspend fun persistDispositionSafely(
         claimed: OutboxOperationEntity,
         disposition: OutboxSendDisposition,
         orderDto: OrderDto?,
         nowEpochMs: Long,
+    ): OutboxSendDisposition {
+        return try {
+            persistDispositionAtomic(claimed, disposition, orderDto, nowEpochMs)
+            disposition
+        } catch (_: LocalMirrorMissingException) {
+            val fallback = OutboxSendDisposition.UnknownResult(
+                retryCount = claimed.retryCount + 1,
+                nextRetryAtEpochMs = SyncBackoff.nextRetryAtEpochMs(nowEpochMs, claimed.retryCount + 1),
+                lastError = "LOCAL_MIRROR_MISSING: entity=${claimed.entityId}",
+            )
+            // Outbox still IN_PROGRESS after rollback — clear claim without local mirror.
+            persistOutboxOnly(claimed, fallback)
+            fallback
+        }
+    }
+
+    private suspend fun persistDispositionAtomic(
+        claimed: OutboxOperationEntity,
+        disposition: OutboxSendDisposition,
+        orderDto: OrderDto?,
+        nowEpochMs: Long,
+    ) {
+        database.withTransaction {
+            writeOutboxState(claimed, disposition)
+            when (claimed.operationType) {
+                OutboxOperationType.ORDER_CREATE -> applyCreateSideEffects(
+                    claimed = claimed,
+                    disposition = disposition,
+                    orderDto = orderDto,
+                    nowEpochMs = nowEpochMs,
+                )
+                OutboxOperationType.ORDER_CONFIRM_PAYMENT -> applyPaymentSideEffects(
+                    claimed = claimed,
+                    disposition = disposition,
+                    orderDto = orderDto,
+                    nowEpochMs = nowEpochMs,
+                )
+                OutboxOperationType.KITCHEN_ITEM_STATUS -> Unit
+            }
+        }
+    }
+
+    private suspend fun persistOutboxOnly(
+        claimed: OutboxOperationEntity,
+        disposition: OutboxSendDisposition,
+    ) {
+        database.withTransaction {
+            writeOutboxState(claimed, disposition)
+        }
+    }
+
+    private suspend fun writeOutboxState(
+        claimed: OutboxOperationEntity,
+        disposition: OutboxSendDisposition,
     ) {
         val status = disposition.toOutboxStatus()
         val retryCount = when (disposition) {
@@ -175,7 +238,7 @@ class SyncEngine @Inject constructor(
             else -> null
         }
 
-        outboxDao.updateState(
+        val rows = outboxDao.updateState(
             operationId = claimed.operationId,
             status = status,
             retryCount = retryCount,
@@ -186,21 +249,8 @@ class SyncEngine @Inject constructor(
             claimedBy = null,
             leaseUntilEpochMs = null,
         )
-
-        when (claimed.operationType) {
-            OutboxOperationType.ORDER_CREATE -> applyCreateSideEffects(
-                claimed = claimed,
-                disposition = disposition,
-                orderDto = orderDto,
-                nowEpochMs = nowEpochMs,
-            )
-            OutboxOperationType.ORDER_CONFIRM_PAYMENT -> applyPaymentSideEffects(
-                claimed = claimed,
-                disposition = disposition,
-                orderDto = orderDto,
-                nowEpochMs = nowEpochMs,
-            )
-            OutboxOperationType.KITCHEN_ITEM_STATUS -> Unit // no kitchen mirror table in 6.3
+        if (rows != 1) {
+            error("Outbox updateState rows=$rows for ${claimed.operationId}")
         }
     }
 
@@ -212,33 +262,33 @@ class SyncEngine @Inject constructor(
     ) {
         when (disposition) {
             is OutboxSendDisposition.Confirmed -> {
-                val dto = orderDto ?: return
+                val dto = orderDto
+                    ?: throw LocalMirrorMissingException("missing OrderDto for create confirm")
                 // Create success must not imply payment.
-                localOrderDao.updateServerAck(
+                val rows = localOrderDao.updateServerAck(
                     orderUuid = claimed.entityId,
                     serverNumber = dto.number,
                     serverTotalKopecks = dto.total,
                     syncStatus = LocalOrderSyncStatus.SYNCED,
                     updatedAtEpochMs = nowEpochMs,
                 )
+                if (rows != 1) throw LocalMirrorMissingException(claimed.entityId)
             }
             is OutboxSendDisposition.Conflict -> {
-                if (disposition.lastError.startsWith("PRICE_CONFLICT") ||
-                    disposition.lastError.startsWith("MENU_VERSION_STALE")
-                ) {
-                    localOrderDao.updateSyncStatus(
-                        orderUuid = claimed.entityId,
-                        status = LocalOrderSyncStatus.CONFLICT,
-                        updatedAtEpochMs = nowEpochMs,
-                    )
-                }
+                val rows = localOrderDao.updateSyncStatus(
+                    orderUuid = claimed.entityId,
+                    status = LocalOrderSyncStatus.CONFLICT,
+                    updatedAtEpochMs = nowEpochMs,
+                )
+                if (rows != 1) throw LocalMirrorMissingException(claimed.entityId)
             }
             is OutboxSendDisposition.FailedFinal -> {
-                localOrderDao.updateSyncStatus(
+                val rows = localOrderDao.updateSyncStatus(
                     orderUuid = claimed.entityId,
                     status = LocalOrderSyncStatus.FAILED_FINAL,
                     updatedAtEpochMs = nowEpochMs,
                 )
+                if (rows != 1) throw LocalMirrorMissingException(claimed.entityId)
             }
             else -> Unit
         }
@@ -251,14 +301,16 @@ class SyncEngine @Inject constructor(
         nowEpochMs: Long,
     ) {
         if (disposition !is OutboxSendDisposition.Confirmed) return
-        val dto = orderDto ?: return
-        localOrderDao.updatePaymentMirror(
+        val dto = orderDto
+            ?: throw LocalMirrorMissingException("missing OrderDto for payment confirm")
+        val rows = localOrderDao.updatePaymentMirror(
             orderUuid = claimed.entityId,
             paymentStatus = dto.paymentStatus,
             serverNumber = dto.number,
             serverTotalKopecks = dto.total,
             updatedAtEpochMs = nowEpochMs,
         )
+        if (rows != 1) throw LocalMirrorMissingException(claimed.entityId)
     }
 
     private fun SyncResult.accumulate(disposition: OutboxSendDisposition): SyncResult =
@@ -271,6 +323,8 @@ class SyncEngine @Inject constructor(
             is OutboxSendDisposition.Conflict -> copy(conflicts = conflicts + 1)
             is OutboxSendDisposition.FailedFinal -> copy(failedFinal = failedFinal + 1)
         }
+
+    private class LocalMirrorMissingException(message: String) : Exception(message)
 
     companion object {
         const val DEFAULT_LEASE_MS: Long = 60_000L

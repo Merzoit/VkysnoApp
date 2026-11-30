@@ -10,9 +10,12 @@ import io.mockk.coVerify
 import io.mockk.mockk
 import io.mockk.slot
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
@@ -40,10 +43,10 @@ import ru.vkysno.app.core.database.OutboxStatus
 import ru.vkysno.app.core.database.VkysnoDatabase
 import ru.vkysno.app.data.remote.NetworkErrorMapper
 import ru.vkysno.app.data.remote.VkysnoApi
-import ru.vkysno.app.data.remote.dto.ConfirmPaymentRequestDto
-import ru.vkysno.app.data.remote.dto.CreateOrderRequestDto
-import ru.vkysno.app.data.remote.dto.CreateOrderItemDto
 import ru.vkysno.app.data.remote.dto.ClientSnapshotDto
+import ru.vkysno.app.data.remote.dto.ConfirmPaymentRequestDto
+import ru.vkysno.app.data.remote.dto.CreateOrderItemDto
+import ru.vkysno.app.data.remote.dto.CreateOrderRequestDto
 import ru.vkysno.app.data.remote.dto.KitchenItemDto
 import ru.vkysno.app.data.remote.dto.KitchenStatusUpdateRequestDto
 import ru.vkysno.app.data.remote.dto.OrderDto
@@ -73,6 +76,7 @@ class SyncEngineTest {
             .build()
         clock = MutableSyncClock(1_000_000L)
         engine = SyncEngine(
+            database = db,
             outboxDao = db.outboxDao(),
             localOrderDao = db.localOrderDao(),
             syncStateDao = db.syncStateDao(),
@@ -88,8 +92,8 @@ class SyncEngineTest {
 
     @Test
     fun orderCreate_success_confirmedAndLocalSynced() = runBlocking {
-        val payload = createPayload()
-        insertLocalOrder()
+        val payload = createPayload("op-create")
+        insertLocalOrder(createOpId = "op-create")
         insertOutbox(OutboxOperationType.ORDER_CREATE, payload, id = "op-create")
 
         coEvery { api.createOrder(any()) } returns Response.success(orderDto())
@@ -112,11 +116,11 @@ class SyncEngineTest {
 
     @Test
     fun payment_waitsForCreateDependency() = runBlocking {
-        insertLocalOrder()
-        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload(), id = "op-create")
+        insertLocalOrder(createOpId = "op-create")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-create"), id = "op-create")
         insertOutbox(
             type = OutboxOperationType.ORDER_CONFIRM_PAYMENT,
-            payload = paymentPayload(),
+            payload = paymentPayload("op-pay"),
             id = "op-pay",
             dependsOn = "op-create",
         )
@@ -139,7 +143,7 @@ class SyncEngineTest {
     fun payment_notSentWhenCreateStillPending() = runBlocking {
         insertOutbox(
             type = OutboxOperationType.ORDER_CREATE,
-            payload = createPayload(),
+            payload = createPayload("op-create-blocked"),
             id = "op-create-blocked",
             status = OutboxStatus.RETRY_WAIT,
             nextRetry = clock.nowEpochMs() + 60_000L,
@@ -147,7 +151,7 @@ class SyncEngineTest {
         )
         insertOutbox(
             type = OutboxOperationType.ORDER_CONFIRM_PAYMENT,
-            payload = paymentPayload(),
+            payload = paymentPayload("op-pay"),
             id = "op-pay",
             dependsOn = "op-create-blocked",
         )
@@ -160,7 +164,7 @@ class SyncEngineTest {
 
     @Test
     fun kitchenStatus_usesEndpointAndPayload() = runBlocking {
-        val payload = kitchenPayload()
+        val payload = kitchenPayload("op-kit")
         insertOutbox(
             type = OutboxOperationType.KITCHEN_ITEM_STATUS,
             payload = payload,
@@ -188,7 +192,7 @@ class SyncEngineTest {
 
     @Test
     fun timeout_retriesSameOperationIdAndPayload() = runBlocking {
-        val payload = createPayload()
+        val payload = createPayload("op-to")
         insertOutbox(OutboxOperationType.ORDER_CREATE, payload, id = "op-to")
         coEvery { api.createOrder(any()) } throws SocketTimeoutException("t")
 
@@ -204,7 +208,7 @@ class SyncEngineTest {
 
     @Test
     fun http5xx_setsRetryWaitAndNextRetryAt() = runBlocking {
-        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload(), id = "op-5xx")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-5xx"), id = "op-5xx")
         coEvery { api.createOrder(any()) } returns Response.error(
             503,
             """{"error":{"code":"X","message":"down"}}""".toResponseBody("application/json".toMediaType()),
@@ -217,7 +221,7 @@ class SyncEngineTest {
 
     @Test
     fun http429_usesRetryAfterHeader() = runBlocking {
-        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload(), id = "op-429")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-429"), id = "op-429")
         val raw = OkHttpResponse.Builder()
             .request(Request.Builder().url("http://localhost/").build())
             .protocol(Protocol.HTTP_1_1)
@@ -238,10 +242,10 @@ class SyncEngineTest {
 
     @Test
     fun http401_stopsFlushAndKeepsOutbox() = runBlocking {
-        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload(), id = "op-a")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-a"), id = "op-a")
         insertOutbox(
             OutboxOperationType.KITCHEN_ITEM_STATUS,
-            kitchenPayload(),
+            kitchenPayload("op-b"),
             id = "op-b",
             entityId = "item-1",
         )
@@ -259,8 +263,8 @@ class SyncEngineTest {
 
     @Test
     fun priceConflict_marksConflictWithoutSilentPriceAccept() = runBlocking {
-        insertLocalOrder()
-        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload(), id = "op-pc")
+        insertLocalOrder(createOpId = "op-pc")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-pc"), id = "op-pc")
         coEvery { api.createOrder(any()) } returns conflict("PRICE_CONFLICT")
         engine.flush()
         assertEquals(OutboxStatus.CONFLICT, db.outboxDao().getById("op-pc")!!.status)
@@ -270,8 +274,8 @@ class SyncEngineTest {
 
     @Test
     fun menuVersionStale_marksConflict() = runBlocking {
-        insertLocalOrder()
-        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload(), id = "op-mv")
+        insertLocalOrder(createOpId = "op-mv")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-mv"), id = "op-mv")
         coEvery { api.createOrder(any()) } returns conflict("MENU_VERSION_STALE")
         engine.flush()
         assertEquals(OutboxStatus.CONFLICT, db.outboxDao().getById("op-mv")!!.status)
@@ -279,19 +283,21 @@ class SyncEngineTest {
     }
 
     @Test
-    fun idempotencyConflict_marksConflict() = runBlocking {
-        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload(), id = "op-ic")
+    fun idempotencyConflict_marksConflictOnOutboxAndLocalOrder() = runBlocking {
+        insertLocalOrder(createOpId = "op-ic")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-ic"), id = "op-ic")
         coEvery { api.createOrder(any()) } returns conflict("IDEMPOTENCY_CONFLICT")
         engine.flush()
         assertEquals(OutboxStatus.CONFLICT, db.outboxDao().getById("op-ic")!!.status)
         assertEquals("op-ic", db.outboxDao().getById("op-ic")!!.operationId)
+        assertEquals(LocalOrderSyncStatus.CONFLICT, db.localOrderDao().getOrder("ord-1")!!.syncStatus)
     }
 
     @Test
     fun kitchenOrderStateError_noInfiniteRetry() = runBlocking {
         insertOutbox(
             OutboxOperationType.KITCHEN_ITEM_STATUS,
-            kitchenPayload(),
+            kitchenPayload("op-ose"),
             id = "op-ose",
             entityId = "item-1",
         )
@@ -306,7 +312,7 @@ class SyncEngineTest {
     fun futureNextRetry_skipsHttp() = runBlocking {
         insertOutbox(
             type = OutboxOperationType.ORDER_CREATE,
-            payload = createPayload(),
+            payload = createPayload("op-later"),
             id = "op-later",
             status = OutboxStatus.RETRY_WAIT,
             nextRetry = clock.nowEpochMs() + 60_000L,
@@ -318,7 +324,8 @@ class SyncEngineTest {
 
     @Test
     fun staleInProgress_recoveredToUnknownWithoutChangingPayload() = runBlocking {
-        val payload = createPayload()
+        val payload = createPayload("op-stale")
+        insertLocalOrder(createOpId = "op-stale")
         db.outboxDao().insert(
             OutboxOperationEntity(
                 operationId = "op-stale",
@@ -334,7 +341,6 @@ class SyncEngineTest {
                 leaseUntilEpochMs = clock.nowEpochMs() - 1_000L,
             ),
         )
-        // After recovery the op becomes ready; identical retry must keep payload.
         coEvery { api.createOrder(any()) } returns Response.success(orderDto())
         val result = engine.flush()
         assertEquals(1, result.recoveredStale)
@@ -348,7 +354,8 @@ class SyncEngineTest {
 
     @Test
     fun concurrentFlush_noParallelHttp() = runTest {
-        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload(), id = "op-c1")
+        insertLocalOrder(createOpId = "op-c1")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-c1"), id = "op-c1")
         val inFlight = AtomicInteger(0)
         val maxInFlight = AtomicInteger(0)
         val release = CompletableDeferred<Unit>()
@@ -373,10 +380,11 @@ class SyncEngineTest {
 
     @Test
     fun independentOps_sentSequentially() = runBlocking {
-        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload(), id = "op-1", entityId = "ord-1")
+        insertLocalOrder(createOpId = "op-1")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-1"), id = "op-1", entityId = "ord-1")
         insertOutbox(
             OutboxOperationType.KITCHEN_ITEM_STATUS,
-            kitchenPayload(),
+            kitchenPayload("op-2"),
             id = "op-2",
             entityId = "item-1",
         )
@@ -396,26 +404,84 @@ class SyncEngineTest {
     }
 
     @Test
-    fun cancellation_propagatesAndLeavesRecoverableOp() = runBlocking {
-        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload(), id = "op-cancel")
+    fun realCoroutineCancellation_duringHttp_persistsUnknown() = runBlocking {
+        val payload = createPayload("op-cancel")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, payload, id = "op-cancel")
+        val gate = CompletableDeferred<Unit>()
+        coEvery { api.createOrder(any()) } coAnswers {
+            gate.await()
+            Response.success(orderDto())
+        }
+
+        val job = launch(Dispatchers.IO) {
+            engine.flush()
+        }
+        delay(100)
+        assertTrue(job.isActive)
+        job.cancelAndJoin()
+
+        val op = db.outboxDao().getById("op-cancel")!!
+        assertEquals(OutboxStatus.UNKNOWN_RESULT, op.status)
+        assertNull(op.claimedBy)
+        assertNull(op.leaseUntilEpochMs)
+        assertEquals("op-cancel", op.operationId)
+        assertEquals(payload, op.payload)
+        assertEquals("hash-create", op.payloadHash)
+        assertTrue(job.isCancelled)
+    }
+
+    @Test
+    fun cancellation_duringPersist_afterHttp_leavesUnknownNotInProgress() = runBlocking {
+        val payload = createPayload("op-persist-cancel")
+        insertLocalOrder(createOpId = "op-persist-cancel")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, payload, id = "op-persist-cancel")
+
+        val afterHttp = CompletableDeferred<Unit>()
+        val allowPersist = CompletableDeferred<Unit>()
+        coEvery { api.createOrder(any()) } coAnswers {
+            afterHttp.complete(Unit)
+            allowPersist.await()
+            Response.success(orderDto())
+        }
+
+        val job = launch(Dispatchers.IO) {
+            engine.flush()
+        }
+        afterHttp.await()
+        // Cancel while HTTP suspended before returning — then complete HTTP under cancel.
+        job.cancel()
+        allowPersist.complete(Unit)
+        job.join()
+
+        val op = db.outboxDao().getById("op-persist-cancel")!!
+        assertEquals(OutboxStatus.UNKNOWN_RESULT, op.status)
+        assertNull(op.claimedBy)
+        assertEquals(payload, op.payload)
+        assertEquals("op-persist-cancel", op.operationId)
+    }
+
+    @Test
+    fun mockThrownCancellation_stillPersistsUnknown() = runBlocking {
+        val payload = createPayload("op-cancel-throw")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, payload, id = "op-cancel-throw")
         coEvery { api.createOrder(any()) } throws CancellationException("boom")
         try {
             engine.flush()
             fail("expected cancellation")
         } catch (_: CancellationException) {
         }
-        val op = db.outboxDao().getById("op-cancel")!!
+        val op = db.outboxDao().getById("op-cancel-throw")!!
         assertEquals(OutboxStatus.UNKNOWN_RESULT, op.status)
-        assertEquals("op-cancel", op.operationId)
-        assertEquals(createPayload(), op.payload)
+        assertEquals(payload, op.payload)
     }
 
     @Test
     fun failedCreate_doesNotSendDependentPayment() = runBlocking {
-        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload(), id = "op-create")
+        insertLocalOrder(createOpId = "op-create")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-create"), id = "op-create")
         insertOutbox(
             OutboxOperationType.ORDER_CONFIRM_PAYMENT,
-            paymentPayload(),
+            paymentPayload("op-pay"),
             id = "op-pay",
             dependsOn = "op-create",
         )
@@ -426,8 +492,122 @@ class SyncEngineTest {
     }
 
     @Test
+    fun missingLocalOrder_onCreateSuccess_rollsBackToUnknown() = runBlocking {
+        val payload = createPayload("op-nolocal")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, payload, id = "op-nolocal")
+        coEvery { api.createOrder(any()) } returns Response.success(orderDto())
+
+        val result = engine.flush()
+        assertEquals(0, result.confirmed)
+        assertEquals(1, result.retryScheduled)
+        val op = db.outboxDao().getById("op-nolocal")!!
+        assertEquals(OutboxStatus.UNKNOWN_RESULT, op.status)
+        assertTrue(op.lastError!!.contains("LOCAL_MIRROR_MISSING"))
+        assertEquals(payload, op.payload)
+        assertNull(db.localOrderDao().getOrder("ord-1"))
+    }
+
+    @Test
+    fun paymentSuccess_updatesOutboxAndPaymentMirrorAtomically() = runBlocking {
+        insertLocalOrder(createOpId = "op-create", sync = LocalOrderSyncStatus.SYNCED, number = 42)
+        // Create already confirmed dependency
+        db.outboxDao().insert(
+            OutboxOperationEntity(
+                operationId = "op-create",
+                deviceId = "dev-1",
+                operationType = OutboxOperationType.ORDER_CREATE,
+                entityId = "ord-1",
+                payload = createPayload("op-create"),
+                payloadHash = "hash-create",
+                createdAtEpochMs = 1L,
+                status = OutboxStatus.CONFIRMED,
+            ),
+        )
+        insertOutbox(
+            OutboxOperationType.ORDER_CONFIRM_PAYMENT,
+            paymentPayload("op-pay"),
+            id = "op-pay",
+            dependsOn = "op-create",
+        )
+        coEvery { api.confirmPayment(any(), any()) } returns Response.success(orderDto(payment = "PAID"))
+
+        engine.flush()
+        assertEquals(OutboxStatus.CONFIRMED, db.outboxDao().getById("op-pay")!!.status)
+        assertEquals("PAID", db.localOrderDao().getOrder("ord-1")!!.paymentStatus)
+        assertEquals(42L, db.localOrderDao().getOrder("ord-1")!!.serverNumber)
+    }
+
+    @Test
+    fun operationIdMismatch_create_failsWithoutHttp() = runBlocking {
+        insertLocalOrder(createOpId = "op-mismatch")
+        insertOutbox(
+            OutboxOperationType.ORDER_CREATE,
+            createPayload("wrong-id"),
+            id = "op-mismatch",
+        )
+        engine.flush()
+        coVerify(exactly = 0) { api.createOrder(any()) }
+        val op = db.outboxDao().getById("op-mismatch")!!
+        assertEquals(OutboxStatus.FAILED_FINAL, op.status)
+        assertTrue(op.lastError!!.contains("PAYLOAD_OPERATION_ID_MISMATCH"))
+        assertEquals(createPayload("wrong-id"), op.payload)
+        assertEquals(LocalOrderSyncStatus.FAILED_FINAL, db.localOrderDao().getOrder("ord-1")!!.syncStatus)
+    }
+
+    @Test
+    fun operationIdMismatch_payment_failsWithoutHttp() = runBlocking {
+        insertLocalOrder(createOpId = "x", sync = LocalOrderSyncStatus.SYNCED)
+        db.outboxDao().insert(
+            OutboxOperationEntity(
+                operationId = "dep",
+                deviceId = "dev-1",
+                operationType = OutboxOperationType.ORDER_CREATE,
+                entityId = "ord-1",
+                payload = "{}",
+                payloadHash = "h",
+                createdAtEpochMs = 1L,
+                status = OutboxStatus.CONFIRMED,
+            ),
+        )
+        insertOutbox(
+            OutboxOperationType.ORDER_CONFIRM_PAYMENT,
+            paymentPayload("wrong-pay"),
+            id = "op-pay-mm",
+            dependsOn = "dep",
+        )
+        engine.flush()
+        coVerify(exactly = 0) { api.confirmPayment(any(), any()) }
+        assertEquals(OutboxStatus.FAILED_FINAL, db.outboxDao().getById("op-pay-mm")!!.status)
+    }
+
+    @Test
+    fun operationIdMismatch_kitchen_failsWithoutHttp() = runBlocking {
+        insertOutbox(
+            OutboxOperationType.KITCHEN_ITEM_STATUS,
+            kitchenPayload("wrong-kit"),
+            id = "op-kit-mm",
+            entityId = "item-1",
+        )
+        engine.flush()
+        coVerify(exactly = 0) { api.updateKitchenItemStatus(any(), any()) }
+        val op = db.outboxDao().getById("op-kit-mm")!!
+        assertEquals(OutboxStatus.FAILED_FINAL, op.status)
+        assertTrue(op.lastError!!.contains("PAYLOAD_OPERATION_ID_MISMATCH"))
+    }
+
+    @Test
+    fun corruptedPayload_failsFinalWithoutHttp() = runBlocking {
+        insertLocalOrder(createOpId = "op-bad")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, "{not-json", id = "op-bad")
+        engine.flush()
+        coVerify(exactly = 0) { api.createOrder(any()) }
+        assertEquals(OutboxStatus.FAILED_FINAL, db.outboxDao().getById("op-bad")!!.status)
+        assertTrue(db.outboxDao().getById("op-bad")!!.lastError!!.contains("PAYLOAD_DECODE"))
+    }
+
+    @Test
     fun tryClaim_secondCallerLoses() = runBlocking {
-        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload(), id = "op-race")
+        insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-race"), id = "op-race")
         val dao = db.outboxDao()
         val now = clock.nowEpochMs()
         val a = dao.tryClaim("op-race", now, "w1", now + 60_000)
@@ -439,9 +619,9 @@ class SyncEngineTest {
 
     // --- helpers ---
 
-    private fun createPayload(): String {
+    private fun createPayload(operationId: String): String {
         val dto = CreateOrderRequestDto(
-            operationId = "op-create",
+            operationId = operationId,
             id = "ord-1",
             comment = "",
             clientCreatedAt = "2026-11-30T12:00:00Z",
@@ -464,19 +644,19 @@ class SyncEngineTest {
         return createAdapter.toJson(dto)
     }
 
-    private fun paymentPayload(): String =
+    private fun paymentPayload(operationId: String): String =
         paymentAdapter.toJson(
             ConfirmPaymentRequestDto(
-                operationId = "op-pay",
+                operationId = operationId,
                 paymentMethod = "CASH_EXTERNAL",
                 paymentReference = "r1",
                 paidAt = "2026-11-30T12:05:00Z",
             ),
         )
 
-    private fun kitchenPayload(): String =
+    private fun kitchenPayload(operationId: String): String =
         kitchenAdapter.toJson(
-            KitchenStatusUpdateRequestDto(status = "PREPARING", operationId = "op-kit"),
+            KitchenStatusUpdateRequestDto(status = "PREPARING", operationId = operationId),
         )
 
     private fun orderDto(payment: String = "UNPAID") = OrderDto(
@@ -495,18 +675,22 @@ class SyncEngineTest {
                 .toResponseBody("application/json".toMediaType()),
         )
 
-    private suspend fun insertLocalOrder() {
+    private suspend fun insertLocalOrder(
+        createOpId: String,
+        sync: LocalOrderSyncStatus = LocalOrderSyncStatus.PENDING_SYNC,
+        number: Long? = null,
+    ) {
         db.localOrderDao().insertOrder(
             LocalOrderEntity(
                 orderUuid = "ord-1",
-                serverNumber = null,
-                syncStatus = LocalOrderSyncStatus.PENDING_SYNC,
+                serverNumber = number,
+                syncStatus = sync,
                 paymentStatus = "UNPAID",
                 previewTotalKopecks = 35000,
-                serverTotalKopecks = null,
+                serverTotalKopecks = number?.let { 70000L },
                 menuVersion = 3,
                 clientCreatedAt = "2026-11-30T12:00:00Z",
-                createOperationId = "op-create",
+                createOperationId = createOpId,
                 createPayloadHash = "hash-create",
                 createdAtEpochMs = 1L,
                 updatedAtEpochMs = 1L,
@@ -537,7 +721,7 @@ class SyncEngineTest {
                     OutboxOperationType.KITCHEN_ITEM_STATUS -> "hash-kit"
                 },
                 createdAtEpochMs = when (id) {
-                    "op-1", "op-create", "op-a", "op-create-missing" -> 1L
+                    "op-1", "op-create", "op-a" -> 1L
                     "op-2", "op-pay", "op-b" -> 2L
                     else -> 1L
                 },
@@ -551,8 +735,5 @@ class SyncEngineTest {
 
     private class MutableSyncClock(private var now: Long) : SyncClock {
         override fun nowEpochMs(): Long = now
-        fun advance(ms: Long) {
-            now += ms
-        }
     }
 }

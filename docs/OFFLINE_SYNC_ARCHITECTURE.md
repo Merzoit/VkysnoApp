@@ -632,9 +632,12 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 - Process-wide `Mutex`; hold от claim до HTTP + Room persist.
 - Последовательная отправка всех ops в одном процессе.
 - Atomic `OutboxDao.tryClaim()`; payload / operationId / payloadHash immutable.
+- **Атомарный persist:** `database.withTransaction` обновляет Outbox + LocalOrder mirror вместе; при отсутствии LocalOrder — rollback и `UNKNOWN_RESULT` (`LOCAL_MIRROR_MISSING`).
+- **Cancellation:** `CancellationException` → persist `UNKNOWN_RESULT` в `withContext(NonCancellable)`, затем rethrow; persist после HTTP тоже под `NonCancellable`.
+- **Payload integrity:** перед HTTP `payload.operation_id` должен совпадать с Outbox `operationId`, иначе `FAILED_FINAL` без сети.
 - Recovery stale `IN_PROGRESS` (lease expired) один раз на процесс под mutex → `UNKNOWN_RESULT`.
 - Push через существующий `VkysnoApi` (create / confirm-payment / kitchen status).
-- Классификация: 2xx→CONFIRMED; timeout/network→UNKNOWN_RESULT; 5xx/429→RETRY_WAIT; 401/403→stop flush + RETRY_WAIT; PRICE/MENU/IDEMPOTENCY→CONFLICT; kitchen ORDER_STATE_ERROR→CONFLICT.
+- Классификация: 2xx→CONFIRMED; timeout/network→UNKNOWN_RESULT; 5xx/429→RETRY_WAIT; 401/403→stop flush + RETRY_WAIT; PRICE/MENU/IDEMPOTENCY→CONFLICT (+ LocalOrder CONFLICT); kitchen ORDER_STATE_ERROR→CONFLICT.
 - Backoff: 2s×2^(n-1), cap 5 мин; `Retry-After` для 429.
 - Lease = 60s (≥ OkHttp 10+15s timeouts).
 

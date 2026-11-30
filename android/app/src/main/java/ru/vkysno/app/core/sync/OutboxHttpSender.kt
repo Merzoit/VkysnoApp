@@ -12,7 +12,6 @@ import ru.vkysno.app.data.remote.dto.CreateOrderRequestDto
 import ru.vkysno.app.data.remote.dto.KitchenItemDto
 import ru.vkysno.app.data.remote.dto.KitchenStatusUpdateRequestDto
 import ru.vkysno.app.data.remote.dto.OrderDto
-import ru.vkysno.app.domain.model.AppError
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -63,28 +62,31 @@ class OutboxHttpSender @Inject constructor(
     }
 
     private suspend fun sendCreate(op: OutboxOperationEntity, now: Long): HttpAttempt {
-        val body = createAdapter.fromJson(op.payload)
+        val body = decodePayload(op.payload, createAdapter, "CreateOrderRequestDto")
             ?: return HttpAttempt(
                 OutboxSendDisposition.FailedFinal("PAYLOAD_DECODE: CreateOrderRequestDto"),
             )
+        mismatchOrNull(op.operationId, body.operationId)?.let { return HttpAttempt(it) }
         val response = api.createOrder(body)
         return mapOrderResponse(op, response, now)
     }
 
     private suspend fun sendPayment(op: OutboxOperationEntity, now: Long): HttpAttempt {
-        val body = paymentAdapter.fromJson(op.payload)
+        val body = decodePayload(op.payload, paymentAdapter, "ConfirmPaymentRequestDto")
             ?: return HttpAttempt(
                 OutboxSendDisposition.FailedFinal("PAYLOAD_DECODE: ConfirmPaymentRequestDto"),
             )
+        mismatchOrNull(op.operationId, body.operationId)?.let { return HttpAttempt(it) }
         val response = api.confirmPayment(op.entityId, body)
         return mapOrderResponse(op, response, now)
     }
 
     private suspend fun sendKitchen(op: OutboxOperationEntity, now: Long): HttpAttempt {
-        val body = kitchenAdapter.fromJson(op.payload)
+        val body = decodePayload(op.payload, kitchenAdapter, "KitchenStatusUpdateRequestDto")
             ?: return HttpAttempt(
                 OutboxSendDisposition.FailedFinal("PAYLOAD_DECODE: KitchenStatusUpdateRequestDto"),
             )
+        mismatchOrNull(op.operationId, body.operationId)?.let { return HttpAttempt(it) }
         val response = api.updateKitchenItemStatus(op.entityId, body)
         if (!response.isSuccessful) {
             return HttpAttempt(mapError(op, response, now))
@@ -103,6 +105,30 @@ class OutboxHttpSender @Inject constructor(
             disposition = OutboxSendDisposition.Confirmed(kitchenItemAdapter.toJson(dto)),
             kitchenItemDto = dto,
         )
+    }
+
+    private fun mismatchOrNull(
+        outboxOperationId: String,
+        payloadOperationId: String,
+    ): OutboxSendDisposition.FailedFinal? {
+        if (payloadOperationId == outboxOperationId) return null
+        return OutboxSendDisposition.FailedFinal(
+            "PAYLOAD_OPERATION_ID_MISMATCH: outbox=$outboxOperationId payload=$payloadOperationId",
+        )
+    }
+
+    private fun <T> decodePayload(
+        payload: String,
+        adapter: com.squareup.moshi.JsonAdapter<T>,
+        @Suppress("UNUSED_PARAMETER") label: String,
+    ): T? {
+        return try {
+            adapter.fromJson(payload)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun mapOrderResponse(
