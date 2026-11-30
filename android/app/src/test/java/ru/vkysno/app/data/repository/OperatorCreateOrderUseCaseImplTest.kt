@@ -74,9 +74,14 @@ class OperatorCreateOrderUseCaseImplTest {
             outboxDao = db.outboxDao(),
             localOrderDao = db.localOrderDao(),
             kitchenItemDao = db.kitchenItemDao(),
+            deviceDao = db.registeredDeviceDao(),
             syncStateDao = db.syncStateDao(),
             httpSender = OutboxHttpSender(api, moshi, NetworkErrorMapper(moshi)),
             kitchenPayloadFactory = ru.vkysno.app.core.sync.KitchenStatusPayloadFactory(moshi),
+            taskOutboxLinker = ru.vkysno.app.core.sync.KitchenTaskOutboxLinker(
+                db.outboxDao(),
+                db.kitchenItemDao(),
+            ),
             clock = SyncClock { 1_000_000L },
         )
         useCase = OperatorCreateOrderUseCaseImpl(

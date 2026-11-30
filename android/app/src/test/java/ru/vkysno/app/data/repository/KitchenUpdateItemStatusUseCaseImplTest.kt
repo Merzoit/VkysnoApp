@@ -29,8 +29,11 @@ import ru.vkysno.app.core.database.OutboxStatus
 import ru.vkysno.app.core.database.OutboxTargetKind
 import ru.vkysno.app.core.database.RegisteredDeviceEntity
 import ru.vkysno.app.core.database.VkysnoDatabase
+import ru.vkysno.app.core.database.OutboxOperationEntity
 import ru.vkysno.app.core.sync.KitchenStatusPayloadFactory
+import ru.vkysno.app.core.sync.KitchenTaskOutboxLinker
 import ru.vkysno.app.core.sync.OutboxHttpSender
+import ru.vkysno.app.core.sync.OutboxPayloadHasher
 import ru.vkysno.app.core.sync.SyncClock
 import ru.vkysno.app.core.sync.SyncEngine
 import ru.vkysno.app.data.remote.NetworkErrorMapper
@@ -70,14 +73,17 @@ class KitchenUpdateItemStatusUseCaseImplTest {
             ),
         )
         seedItem()
+        val linker = KitchenTaskOutboxLinker(db.outboxDao(), db.kitchenItemDao())
         val syncEngine = SyncEngine(
             database = db,
             outboxDao = db.outboxDao(),
             localOrderDao = db.localOrderDao(),
             kitchenItemDao = db.kitchenItemDao(),
+            deviceDao = db.registeredDeviceDao(),
             syncStateDao = db.syncStateDao(),
             httpSender = OutboxHttpSender(api, moshi, NetworkErrorMapper(moshi)),
             kitchenPayloadFactory = KitchenStatusPayloadFactory(moshi),
+            taskOutboxLinker = linker,
             clock = SyncClock { nowMs },
         )
         useCase = KitchenUpdateItemStatusUseCaseImpl(
@@ -86,6 +92,7 @@ class KitchenUpdateItemStatusUseCaseImplTest {
             outboxDao = db.outboxDao(),
             deviceDao = db.registeredDeviceDao(),
             payloadFactory = KitchenStatusPayloadFactory(moshi),
+            taskOutboxLinker = linker,
             syncEngine = syncEngine,
             syncCoordinator = io.mockk.mockk(relaxed = true),
         )
@@ -283,5 +290,156 @@ class KitchenUpdateItemStatusUseCaseImplTest {
         val err = useCase.enqueueIfNeeded("item-1", KitchenItemStatus.PREPARING)
         assertNotNull(err.error)
         assertTrue(db.outboxDao().getByEntityId("item-1").isEmpty())
+    }
+
+    @Test
+    fun legacyPreparing_thenTaskReady_dependsOnLegacyAndWaits() = runBlocking {
+        val legacyPayload = KitchenStatusPayloadFactory(moshi).toJson("op-legacy", KitchenItemStatus.PREPARING)
+        db.outboxDao().insert(
+            OutboxOperationEntity(
+                operationId = "op-legacy",
+                deviceId = "dev-1",
+                operationType = OutboxOperationType.KITCHEN_ITEM_STATUS,
+                entityId = "oi-1",
+                payload = legacyPayload,
+                payloadHash = OutboxPayloadHasher.sha256Hex(legacyPayload),
+                createdAtEpochMs = 10L,
+                status = OutboxStatus.PENDING,
+                targetKind = OutboxTargetKind.LEGACY_ITEM,
+            ),
+        )
+        db.kitchenItemDao().updateLocalDesired("item-1", "PREPARING", 10L)
+
+        coEvery { api.updateKitchenItemStatus(any(), any()) } throws SocketTimeoutException("t")
+        coEvery { api.updateKitchenTaskStatus(any(), any()) } throws SocketTimeoutException("t")
+
+        useCase.execute("item-1", KitchenItemStatus.READY)
+
+        val ready = db.outboxDao().getByEntityId("item-1").single()
+        assertEquals(OutboxTargetKind.KITCHEN_TASK, ready.targetKind)
+        assertEquals("op-legacy", ready.dependsOnOperationId)
+        assertEquals(OutboxStatus.PENDING, ready.status)
+        assertEquals("READY", db.kitchenItemDao().getById("item-1")!!.localDesiredStatus)
+        coVerify(exactly = 0) { api.updateKitchenTaskStatus(any(), any()) }
+        coVerify(exactly = 1) { api.updateKitchenItemStatus("oi-1", any()) }
+    }
+
+    @Test
+    fun legacyHotPreparing_coldReady_noCrossStationDependsOn() = runBlocking {
+        // Both stations cached → legacy cannot be uniquely attributed (no station on outbox row).
+        seedItem(taskId = "task-hot", orderItemId = "oi-shared", stationCode = "HOT", status = "NEW")
+        seedItem(taskId = "task-cold", orderItemId = "oi-shared", stationCode = "COLD", status = "PREPARING")
+        val legacyPayload = KitchenStatusPayloadFactory(moshi).toJson("op-leg-hot", KitchenItemStatus.PREPARING)
+        db.outboxDao().insert(
+            OutboxOperationEntity(
+                operationId = "op-leg-hot",
+                deviceId = "dev-1",
+                operationType = OutboxOperationType.KITCHEN_ITEM_STATUS,
+                entityId = "oi-shared",
+                payload = legacyPayload,
+                payloadHash = OutboxPayloadHasher.sha256Hex(legacyPayload),
+                createdAtEpochMs = 10L,
+                status = OutboxStatus.PENDING,
+                targetKind = OutboxTargetKind.LEGACY_ITEM,
+            ),
+        )
+        db.registeredDeviceDao().upsert(
+            RegisteredDeviceEntity(
+                id = "dev-1",
+                name = "Kitchen",
+                deviceType = "KITCHEN",
+                role = "KITCHEN",
+                kitchenStationCode = "COLD",
+                isActive = true,
+                registeredAt = null,
+                appVersion = "1",
+            ),
+        )
+        coEvery { api.updateKitchenTaskStatus(any(), any()) } throws SocketTimeoutException("t")
+
+        val outcome = useCase.enqueueIfNeeded("task-cold", KitchenItemStatus.READY)
+        assertNull(outcome.error)
+        val coldOp = db.outboxDao().getByEntityId("task-cold").single()
+        assertNull(coldOp.dependsOnOperationId)
+        assertNotEquals("op-leg-hot", coldOp.dependsOnOperationId)
+        assertEquals(OutboxTargetKind.KITCHEN_TASK, coldOp.targetKind)
+    }
+
+    @Test
+    fun reEnqueueReady_afterLegacyChain_reusesTaskOpIdentity() = runBlocking {
+        val legacyPayload = KitchenStatusPayloadFactory(moshi).toJson("op-legacy", KitchenItemStatus.PREPARING)
+        db.outboxDao().insert(
+            OutboxOperationEntity(
+                operationId = "op-legacy",
+                deviceId = "dev-1",
+                operationType = OutboxOperationType.KITCHEN_ITEM_STATUS,
+                entityId = "oi-1",
+                payload = legacyPayload,
+                payloadHash = OutboxPayloadHasher.sha256Hex(legacyPayload),
+                createdAtEpochMs = 10L,
+                status = OutboxStatus.UNKNOWN_RESULT,
+                targetKind = OutboxTargetKind.LEGACY_ITEM,
+            ),
+        )
+        coEvery { api.updateKitchenItemStatus(any(), any()) } throws SocketTimeoutException("t")
+        coEvery { api.updateKitchenTaskStatus(any(), any()) } throws SocketTimeoutException("t")
+
+        useCase.execute("item-1", KitchenItemStatus.READY)
+        val first = db.outboxDao().getByEntityId("item-1").single()
+        val legacyBefore = db.outboxDao().getById("op-legacy")!!
+
+        useCase.execute("item-1", KitchenItemStatus.READY)
+        val second = db.outboxDao().getByEntityId("item-1").single()
+        val legacyAfter = db.outboxDao().getById("op-legacy")!!
+
+        assertEquals(first.operationId, second.operationId)
+        assertEquals(first.payload, second.payload)
+        assertEquals(first.payloadHash, second.payloadHash)
+        assertEquals(legacyBefore.operationId, legacyAfter.operationId)
+        assertEquals(legacyBefore.payload, legacyAfter.payload)
+        assertEquals(legacyBefore.payloadHash, legacyAfter.payloadHash)
+        assertEquals(OutboxTargetKind.LEGACY_ITEM, legacyAfter.targetKind)
+    }
+
+    @Test
+    fun chainSurvivesRestart_legacyThenTaskStillOrdered() = runBlocking {
+        val legacyPayload = KitchenStatusPayloadFactory(moshi).toJson("op-legacy", KitchenItemStatus.PREPARING)
+        db.outboxDao().insert(
+            OutboxOperationEntity(
+                operationId = "op-legacy",
+                deviceId = "dev-1",
+                operationType = OutboxOperationType.KITCHEN_ITEM_STATUS,
+                entityId = "oi-1",
+                payload = legacyPayload,
+                payloadHash = OutboxPayloadHasher.sha256Hex(legacyPayload),
+                createdAtEpochMs = 10L,
+                status = OutboxStatus.PENDING,
+                targetKind = OutboxTargetKind.LEGACY_ITEM,
+            ),
+        )
+        coEvery { api.updateKitchenItemStatus(any(), any()) } throws SocketTimeoutException("t")
+        coEvery { api.updateKitchenTaskStatus(any(), any()) } throws SocketTimeoutException("t")
+        useCase.enqueueIfNeeded("item-1", KitchenItemStatus.READY)
+
+        // Simulate process restart: new SyncEngine + UseCase on same Room DB.
+        val linker = KitchenTaskOutboxLinker(db.outboxDao(), db.kitchenItemDao())
+        val restartedEngine = SyncEngine(
+            database = db,
+            outboxDao = db.outboxDao(),
+            localOrderDao = db.localOrderDao(),
+            kitchenItemDao = db.kitchenItemDao(),
+            deviceDao = db.registeredDeviceDao(),
+            syncStateDao = db.syncStateDao(),
+            httpSender = OutboxHttpSender(api, moshi, NetworkErrorMapper(moshi)),
+            kitchenPayloadFactory = KitchenStatusPayloadFactory(moshi),
+            taskOutboxLinker = linker,
+            clock = SyncClock { nowMs },
+        )
+        restartedEngine.flush()
+
+        assertEquals(OutboxStatus.UNKNOWN_RESULT, db.outboxDao().getById("op-legacy")!!.status)
+        assertEquals(OutboxStatus.PENDING, db.outboxDao().getByEntityId("item-1").single().status)
+        assertEquals("op-legacy", db.outboxDao().getByEntityId("item-1").single().dependsOnOperationId)
+        coVerify(exactly = 0) { api.updateKitchenTaskStatus(any(), any()) }
     }
 }

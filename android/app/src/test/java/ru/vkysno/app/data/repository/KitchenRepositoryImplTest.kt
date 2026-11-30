@@ -19,6 +19,7 @@ import ru.vkysno.app.core.database.KitchenItemDao
 import ru.vkysno.app.core.database.OutboxDao
 import ru.vkysno.app.core.database.RegisteredDeviceDao
 import ru.vkysno.app.core.sync.KitchenStatusPayloadFactory
+import ru.vkysno.app.core.sync.KitchenTaskOutboxLinker
 import ru.vkysno.app.data.remote.NetworkErrorMapper
 import ru.vkysno.app.data.remote.VkysnoApi
 import ru.vkysno.app.data.remote.dto.KitchenItemDto
@@ -36,6 +37,7 @@ class KitchenRepositoryImplTest {
     private val kitchenItemDao = mockk<KitchenItemDao>(relaxed = true)
     private val outboxDao = mockk<OutboxDao>(relaxed = true)
     private val deviceDao = mockk<RegisteredDeviceDao>(relaxed = true)
+    private val taskOutboxLinker = mockk<KitchenTaskOutboxLinker>(relaxed = true)
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
     private val repo = KitchenRepositoryImpl(
         api,
@@ -44,6 +46,7 @@ class KitchenRepositoryImplTest {
         outboxDao,
         deviceDao,
         KitchenStatusPayloadFactory(moshi),
+        taskOutboxLinker,
     )
 
     private fun itemDto(

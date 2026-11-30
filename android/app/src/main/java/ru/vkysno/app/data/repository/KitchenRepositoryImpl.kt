@@ -8,9 +8,9 @@ import ru.vkysno.app.core.database.KitchenItemEntity
 import ru.vkysno.app.core.database.OutboxDao
 import ru.vkysno.app.core.database.OutboxOperationType
 import ru.vkysno.app.core.database.OutboxStatus
-import ru.vkysno.app.core.database.OutboxTargetKind
 import ru.vkysno.app.core.database.RegisteredDeviceDao
 import ru.vkysno.app.core.sync.KitchenStatusPayloadFactory
+import ru.vkysno.app.core.sync.KitchenTaskOutboxLinker
 import ru.vkysno.app.data.remote.NetworkErrorMapper
 import ru.vkysno.app.data.remote.VkysnoApi
 import ru.vkysno.app.data.remote.dto.KitchenItemDto
@@ -38,6 +38,7 @@ class KitchenRepositoryImpl @Inject constructor(
     private val outboxDao: OutboxDao,
     private val deviceDao: RegisteredDeviceDao,
     private val payloadFactory: KitchenStatusPayloadFactory,
+    private val taskOutboxLinker: KitchenTaskOutboxLinker,
 ) : KitchenRepository {
 
     override suspend fun loadBoard(): Result<KitchenBoard> {
@@ -218,23 +219,22 @@ class KitchenRepositoryImpl @Inject constructor(
     }
 
     /**
-     * REST/WS refresh must NOT wipe unfinished local kitchen outbox intent for this task.
+     * REST/WS refresh must NOT wipe unfinished local kitchen outbox intent for this task
+     * (includes uniquely bound LEGACY_ITEM ops).
      */
     private suspend fun resolvePreservedDesired(
         taskId: String,
         @Suppress("UNUSED_PARAMETER") serverStatus: KitchenItemStatus,
     ): String? {
-        val unfinished = outboxDao.getByEntityId(taskId)
-            .filter {
-                it.operationType == OutboxOperationType.KITCHEN_ITEM_STATUS &&
-                    it.targetKind == OutboxTargetKind.KITCHEN_TASK &&
-                    it.status != OutboxStatus.CONFIRMED &&
-                    it.status != OutboxStatus.FAILED_FINAL
-            }
-            .maxByOrNull { it.createdAtEpochMs }
+        val cached = kitchenItemDao.getById(taskId) ?: return null
+        val deviceStation = deviceDao.get()?.kitchenStationCode
+        val unfinished = taskOutboxLinker.unfinishedOperationsForTask(
+            task = cached,
+            deviceStationCode = deviceStation,
+        ).maxByOrNull { it.createdAtEpochMs }
         if (unfinished == null) return null
         return payloadFactory.fromJson(unfinished.payload)?.status
-            ?: kitchenItemDao.getById(taskId)?.localDesiredStatus
+            ?: cached.localDesiredStatus
     }
 
     private fun KitchenItemEntity.toDomain(): KitchenItem =

@@ -15,6 +15,7 @@ import ru.vkysno.app.core.database.OutboxOperationEntity
 import ru.vkysno.app.core.database.OutboxOperationType
 import ru.vkysno.app.core.database.OutboxStatus
 import ru.vkysno.app.core.database.OutboxTargetKind
+import ru.vkysno.app.core.database.RegisteredDeviceDao
 import ru.vkysno.app.core.database.SyncStateDao
 import ru.vkysno.app.core.database.SyncStateEntity
 import ru.vkysno.app.core.database.VkysnoDatabase
@@ -37,9 +38,11 @@ class SyncEngine @Inject constructor(
     private val outboxDao: OutboxDao,
     private val localOrderDao: LocalOrderDao,
     private val kitchenItemDao: KitchenItemDao,
+    private val deviceDao: RegisteredDeviceDao,
     private val syncStateDao: SyncStateDao,
     private val httpSender: OutboxHttpSender,
     private val kitchenPayloadFactory: KitchenStatusPayloadFactory,
+    private val taskOutboxLinker: KitchenTaskOutboxLinker,
     private val clock: SyncClock,
 ) {
     private val mutex = Mutex()
@@ -153,7 +156,7 @@ class SyncEngine @Inject constructor(
     /**
      * 2xx alone is not enough: kitchen body must confirm expected status and task/item identity.
      */
-    private fun refineKitchenDisposition(
+    private suspend fun refineKitchenDisposition(
         claimed: OutboxOperationEntity,
         disposition: OutboxSendDisposition,
         kitchenItemDto: KitchenItemDto?,
@@ -195,6 +198,32 @@ class SyncEngine @Inject constructor(
                             "order_item_id=$orderItemId",
                         serverResultJson = disposition.serverResultJson,
                     )
+                }
+                // If response identifies a task, local row must match legacy entityId + station.
+                val responseTaskId = dto.resolvedTaskId()
+                val local = kitchenItemDao.getById(responseTaskId)
+                if (local != null) {
+                    if (local.orderItemId.isNotBlank() &&
+                        local.orderItemId != claimed.entityId
+                    ) {
+                        return OutboxSendDisposition.Conflict(
+                            lastError = "KITCHEN_LEGACY_TASK_ORDER_ITEM_MISMATCH: " +
+                                "legacy=${claimed.entityId} localOrderItem=${local.orderItemId} " +
+                                "taskId=${local.taskId}",
+                            serverResultJson = disposition.serverResultJson,
+                        )
+                    }
+                    val responseStation = dto.kitchenStationCode?.takeIf { it.isNotBlank() }
+                    if (responseStation != null &&
+                        local.stationCode.isNotBlank() &&
+                        responseStation != local.stationCode
+                    ) {
+                        return OutboxSendDisposition.Conflict(
+                            lastError = "KITCHEN_LEGACY_STATION_MISMATCH: " +
+                                "response=$responseStation local=${local.stationCode}",
+                            serverResultJson = disposition.serverResultJson,
+                        )
+                    }
                 }
             }
         }
@@ -408,14 +437,14 @@ class SyncEngine @Inject constructor(
                     ?: throw LocalMirrorMissingException("missing KitchenItemDto for status confirm")
                 val cached = resolveKitchenCache(claimed, dto)
                     ?: throw LocalMirrorMissingException(claimed.entityId)
-                // Recompute desired tip from remaining unfinished ops of THIS entityId only.
-                val remainingDesired = outboxDao.getByEntityId(claimed.entityId)
-                    .filter {
-                        it.operationType == OutboxOperationType.KITCHEN_ITEM_STATUS &&
-                            it.operationId != claimed.operationId &&
-                            it.status != OutboxStatus.CONFIRMED &&
-                            it.status != OutboxStatus.FAILED_FINAL
-                    }
+                val deviceStation = deviceDao.get()?.kitchenStationCode
+                // Tip across LEGACY_ITEM + KITCHEN_TASK for THIS task (not claimed.entityId alone).
+                val remainingDesired = taskOutboxLinker
+                    .unfinishedOperationsForTask(
+                        task = cached,
+                        deviceStationCode = deviceStation,
+                        excludingOperationId = claimed.operationId,
+                    )
                     .maxByOrNull { it.createdAtEpochMs }
                     ?.let { kitchenPayloadFactory.fromJson(it.payload)?.status }
                 val rows = kitchenItemDao.updateStatuses(
@@ -444,8 +473,9 @@ class SyncEngine @Inject constructor(
             is OutboxSendDisposition.Conflict,
             is OutboxSendDisposition.FailedFinal,
             -> {
-                val cached = resolveKitchenCache(claimed, kitchenItemDto)
-                    ?: throw LocalMirrorMissingException(claimed.entityId)
+                // Identity / status conflicts must keep CONFLICT|FAILED_FINAL in Outbox.
+                // Missing/ambiguous local mirror must not downgrade them to UNKNOWN_RESULT.
+                val cached = resolveKitchenCache(claimed, kitchenItemDto) ?: return
                 kitchenItemDao.update(
                     cached.copy(updatedAtEpochMs = nowEpochMs),
                 )
@@ -458,8 +488,8 @@ class SyncEngine @Inject constructor(
      * Resolve local kitchen_task_cache row for a confirmed/conflicted outbox op.
      *
      * KITCHEN_TASK: entityId is taskId.
-     * LEGACY_ITEM: entityId is OrderItem UUID — map via response task id / orderItemId+station.
-     * Ambiguous legacy mapping → null (caller refuses fake confirm).
+     * LEGACY_ITEM: entityId is OrderItem UUID — map via response task id / orderItemId+station
+     * only when identity is consistent; ambiguous → null (no fake confirm).
      */
     private suspend fun resolveKitchenCache(
         claimed: OutboxOperationEntity,
@@ -469,9 +499,25 @@ class SyncEngine @Inject constructor(
             OutboxTargetKind.KITCHEN_TASK -> return kitchenItemDao.getById(claimed.entityId)
             OutboxTargetKind.LEGACY_ITEM -> {
                 dto?.resolvedTaskId()?.let { taskId ->
-                    kitchenItemDao.getById(taskId)?.let { return it }
+                    val byTask = kitchenItemDao.getById(taskId)
+                    if (byTask != null) {
+                        if (byTask.orderItemId.isNotBlank() &&
+                            byTask.orderItemId != claimed.entityId
+                        ) {
+                            return null
+                        }
+                        val responseStation = dto.kitchenStationCode?.takeIf { it.isNotBlank() }
+                        if (responseStation != null &&
+                            byTask.stationCode.isNotBlank() &&
+                            responseStation != byTask.stationCode
+                        ) {
+                            return null
+                        }
+                        return byTask
+                    }
                 }
                 val station = dto?.kitchenStationCode?.takeIf { it.isNotBlank() }
+                    ?: deviceDao.get()?.kitchenStationCode?.takeIf { it.isNotBlank() }
                 if (station != null) {
                     kitchenItemDao.getByOrderItemIdAndStation(claimed.entityId, station)
                         ?.let { return it }

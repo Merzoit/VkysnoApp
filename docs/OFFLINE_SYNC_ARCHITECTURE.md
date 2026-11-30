@@ -844,6 +844,19 @@ Backend models per-station work as `KitchenTask`. Kitchen HTTP list/status are t
 
 Выбор endpoint — **только** по `targetKind`, без эвристик по UUID.
 
+### Legacy → Task continuity (7.0.1.1)
+
+`KitchenTaskOutboxLinker` строит единую цепочку для KitchenTask:
+
+1. `KITCHEN_TASK` ops: `entityId == taskId`
+2. `LEGACY_ITEM` ops: `entityId == orderItemId` **и** однозначная станция:
+   - локально есть задача `(orderItemId, stationCode)`;
+   - если в кеше **несколько** KitchenTask на один OrderItem (HOT+COLD) — legacy **не** атрибутируется (в Outbox нет station; не угадывать);
+   - на одностанционном kitchen-устройстве REST кеширует только свою станцию → bind однозначен.
+
+Enqueue новой READY после unfinished legacy PREPARING → `dependsOnOperationId = legacy.operationId`.  
+После confirm legacy tip `localDesiredStatus` пересчитывается по **всем** unfinished ops задачи (legacy + task), не по `claimed.entityId` alone.
+
 ### Независимые цепочки
 
 - HOT: `HOT_TASK: NEW→PREPARING→READY` и COLD: `COLD_TASK: …` — два `entityId`, два `dependsOn`-графа.

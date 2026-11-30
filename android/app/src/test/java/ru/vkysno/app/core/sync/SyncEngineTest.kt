@@ -82,9 +82,11 @@ class SyncEngineTest {
             outboxDao = db.outboxDao(),
             localOrderDao = db.localOrderDao(),
             kitchenItemDao = db.kitchenItemDao(),
+            deviceDao = db.registeredDeviceDao(),
             syncStateDao = db.syncStateDao(),
             httpSender = OutboxHttpSender(api, moshi, errorMapper),
             kitchenPayloadFactory = KitchenStatusPayloadFactory(moshi),
+            taskOutboxLinker = KitchenTaskOutboxLinker(db.outboxDao(), db.kitchenItemDao()),
             clock = clock,
         )
     }
@@ -770,6 +772,125 @@ class SyncEngineTest {
     }
 
     @Test
+    fun legacyConfirm_keepsLocalDesiredWhenTaskReadyPending() = runBlocking {
+        seedKitchenDevice("HOT")
+        insertKitchenCache(
+            taskId = "task-hot",
+            orderItemId = "oi-1",
+            station = "HOT",
+            status = "NEW",
+        )
+        db.kitchenItemDao().updateLocalDesired("task-hot", "READY", 1L)
+        insertOutbox(
+            type = OutboxOperationType.KITCHEN_ITEM_STATUS,
+            payload = kitchenPayload("op-legacy"),
+            id = "op-legacy",
+            entityId = "oi-1",
+            targetKind = OutboxTargetKind.LEGACY_ITEM,
+        )
+        val readyPayload = kitchenPayload("op-ready", status = "READY")
+        insertOutbox(
+            type = OutboxOperationType.KITCHEN_ITEM_STATUS,
+            payload = readyPayload,
+            id = "op-ready",
+            entityId = "task-hot",
+            dependsOn = "op-legacy",
+            targetKind = OutboxTargetKind.KITCHEN_TASK,
+        )
+        // Fix createdAt so ready is newer tip.
+        db.openHelper.writableDatabase.execSQL(
+            "UPDATE outbox_operation SET createdAtEpochMs = 2 WHERE operationId = ?",
+            arrayOf("op-ready"),
+        )
+        coEvery { api.updateKitchenItemStatus("oi-1", any()) } returns Response.success(
+            kitchenTaskDto(taskId = "task-hot", orderItemId = "oi-1", status = "PREPARING", station = "HOT"),
+        )
+        // READY may become eligible in the same flush; force network failure so it stays unfinished.
+        coEvery { api.updateKitchenTaskStatus("task-hot", any()) } throws SocketTimeoutException("t")
+
+        engine.flush()
+
+        assertEquals(OutboxStatus.CONFIRMED, db.outboxDao().getById("op-legacy")!!.status)
+        assertEquals("PREPARING", db.kitchenItemDao().getById("task-hot")!!.serverStatus)
+        assertEquals("READY", db.kitchenItemDao().getById("task-hot")!!.localDesiredStatus)
+        assertTrue(
+            db.outboxDao().getById("op-ready")!!.status == OutboxStatus.PENDING ||
+                db.outboxDao().getById("op-ready")!!.status == OutboxStatus.UNKNOWN_RESULT,
+        )
+    }
+
+    @Test
+    fun legacyConfirm_doesNotTouchOtherStationDesired() = runBlocking {
+        seedKitchenDevice("HOT")
+        insertKitchenCache(taskId = "task-hot", orderItemId = "oi-multi", station = "HOT", status = "NEW")
+        insertKitchenCache(taskId = "task-cold", orderItemId = "oi-multi", station = "COLD", status = "NEW")
+        db.kitchenItemDao().updateLocalDesired("task-cold", "PREPARING", 1L)
+        insertOutbox(
+            type = OutboxOperationType.KITCHEN_ITEM_STATUS,
+            payload = kitchenPayload("op-legacy"),
+            id = "op-legacy",
+            entityId = "oi-multi",
+            targetKind = OutboxTargetKind.LEGACY_ITEM,
+        )
+        coEvery { api.updateKitchenItemStatus("oi-multi", any()) } returns Response.success(
+            kitchenTaskDto(taskId = "task-hot", orderItemId = "oi-multi", status = "PREPARING", station = "HOT"),
+        )
+
+        engine.flush()
+
+        assertEquals(OutboxStatus.CONFIRMED, db.outboxDao().getById("op-legacy")!!.status)
+        assertEquals("PREPARING", db.kitchenItemDao().getById("task-hot")!!.serverStatus)
+        assertEquals("NEW", db.kitchenItemDao().getById("task-cold")!!.serverStatus)
+        assertEquals("PREPARING", db.kitchenItemDao().getById("task-cold")!!.localDesiredStatus)
+    }
+
+    @Test
+    fun legacyResponse_orderItemMismatch_notConfirmed() = runBlocking {
+        seedKitchenDevice("HOT")
+        insertKitchenCache(taskId = "task-hot", orderItemId = "oi-1", station = "HOT")
+        insertOutbox(
+            type = OutboxOperationType.KITCHEN_ITEM_STATUS,
+            payload = kitchenPayload("op-legacy"),
+            id = "op-legacy",
+            entityId = "oi-1",
+            targetKind = OutboxTargetKind.LEGACY_ITEM,
+        )
+        coEvery { api.updateKitchenItemStatus(any(), any()) } returns Response.success(
+            kitchenTaskDto(taskId = "task-hot", orderItemId = "oi-OTHER", status = "PREPARING", station = "HOT"),
+        )
+
+        engine.flush()
+
+        val op = db.outboxDao().getById("op-legacy")!!
+        assertEquals(OutboxStatus.CONFLICT, op.status)
+        assertTrue(op.lastError!!.contains("KITCHEN_ORDER_ITEM_ID_MISMATCH"))
+    }
+
+    @Test
+    fun legacyResponse_taskIdPointsToOtherLocalRow_notConfirmed() = runBlocking {
+        seedKitchenDevice("HOT")
+        insertKitchenCache(taskId = "task-a", orderItemId = "oi-a", station = "HOT")
+        insertKitchenCache(taskId = "task-b", orderItemId = "oi-b", station = "HOT")
+        insertOutbox(
+            type = OutboxOperationType.KITCHEN_ITEM_STATUS,
+            payload = kitchenPayload("op-legacy"),
+            id = "op-legacy",
+            entityId = "oi-a",
+            targetKind = OutboxTargetKind.LEGACY_ITEM,
+        )
+        // Response claims task-b while legacy entity is oi-a → local orderItem mismatch.
+        coEvery { api.updateKitchenItemStatus(any(), any()) } returns Response.success(
+            kitchenTaskDto(taskId = "task-b", orderItemId = "oi-a", status = "PREPARING", station = "HOT"),
+        )
+
+        engine.flush()
+
+        val op = db.outboxDao().getById("op-legacy")!!
+        assertEquals(OutboxStatus.CONFLICT, op.status)
+        assertTrue(op.lastError!!.contains("KITCHEN_LEGACY_TASK_ORDER_ITEM_MISMATCH"))
+    }
+
+    @Test
     fun tryClaim_secondCallerLoses() = runBlocking {
         insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-race"), id = "op-race")
         val dao = db.outboxDao()
@@ -818,11 +939,6 @@ class SyncEngineTest {
             ),
         )
 
-    private fun kitchenPayload(operationId: String): String =
-        kitchenAdapter.toJson(
-            KitchenStatusUpdateRequestDto(status = "PREPARING", operationId = operationId),
-        )
-
     private fun orderDto(payment: String = "UNPAID") = OrderDto(
         id = "ord-1",
         number = 42,
@@ -861,6 +977,26 @@ class SyncEngineTest {
             ),
         )
     }
+
+    private suspend fun seedKitchenDevice(station: String) {
+        db.registeredDeviceDao().upsert(
+            ru.vkysno.app.core.database.RegisteredDeviceEntity(
+                id = "dev-1",
+                name = "Kitchen",
+                deviceType = "KITCHEN",
+                role = "KITCHEN",
+                kitchenStationCode = station,
+                isActive = true,
+                registeredAt = null,
+                appVersion = "1",
+            ),
+        )
+    }
+
+    private fun kitchenPayload(operationId: String, status: String = "PREPARING"): String =
+        kitchenAdapter.toJson(
+            KitchenStatusUpdateRequestDto(status = status, operationId = operationId),
+        )
 
     private suspend fun insertKitchenCache(
         taskId: String,

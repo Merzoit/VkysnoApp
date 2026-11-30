@@ -12,6 +12,7 @@ import ru.vkysno.app.core.database.OutboxTargetKind
 import ru.vkysno.app.core.database.RegisteredDeviceDao
 import ru.vkysno.app.core.database.VkysnoDatabase
 import ru.vkysno.app.core.sync.KitchenStatusPayloadFactory
+import ru.vkysno.app.core.sync.KitchenTaskOutboxLinker
 import ru.vkysno.app.core.sync.OutboxPayloadHasher
 import ru.vkysno.app.core.sync.SyncEngine
 import ru.vkysno.app.core.work.SyncCoordinator
@@ -32,6 +33,7 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
     private val outboxDao: OutboxDao,
     private val deviceDao: RegisteredDeviceDao,
     private val payloadFactory: KitchenStatusPayloadFactory,
+    private val taskOutboxLinker: KitchenTaskOutboxLinker,
     private val syncEngine: SyncEngine,
     private val syncCoordinator: SyncCoordinator,
 ) : KitchenUpdateItemStatusUseCase {
@@ -74,8 +76,8 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
 
     /**
      * Atomically inserts Outbox + updates localDesiredStatus for one KitchenTask.
-     * Supports offline chains: NEW→PREPARING then PREPARING→READY with dependsOn
-     * scoped to this [taskId] only (never across stations).
+     * Chains include unfinished LEGACY_ITEM ops uniquely bound to this task
+     * (same OrderItem + station / device) and KITCHEN_TASK ops by taskId.
      */
     suspend fun enqueueIfNeeded(
         taskId: String,
@@ -98,13 +100,10 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
                     )
                 }
 
-                val kitchenOps = outboxDao.getByEntityId(taskId)
-                    .filter {
-                        it.operationType == OutboxOperationType.KITCHEN_ITEM_STATUS &&
-                            it.targetKind == OutboxTargetKind.KITCHEN_TASK
-                    }
-                    .sortedBy { it.createdAtEpochMs }
-
+                val kitchenOps = taskOutboxLinker.operationsForTask(
+                    task = cached,
+                    deviceStationCode = device.kitchenStationCode,
+                )
                 val unfinished = kitchenOps.filter { it.status.isUnfinished() }
                 val blocking = unfinished.firstOrNull {
                     it.status == OutboxStatus.CONFLICT || it.status == OutboxStatus.FAILED_FINAL
@@ -121,9 +120,10 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
                     )
                 }
 
-                // Reuse identical unfinished op (same target + same identity).
+                // Reuse identical unfinished KITCHEN_TASK op (same target + identity).
                 val sameTarget = unfinished.lastOrNull { op ->
-                    payloadFactory.fromJson(op.payload)?.status == targetStatus.name
+                    op.targetKind == OutboxTargetKind.KITCHEN_TASK &&
+                        payloadFactory.fromJson(op.payload)?.status == targetStatus.name
                 }
                 if (sameTarget != null) {
                     val expectedPayload = payloadFactory.toJson(sameTarget.operationId, targetStatus)
@@ -150,13 +150,38 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
                     )
                 }
 
+                // Also reuse unfinished legacy op with same target (do not mint a duplicate
+                // KITCHEN_TASK sibling while legacy PREPARING is still open for identical retry).
+                val sameLegacyTarget = unfinished.lastOrNull { op ->
+                    op.targetKind == OutboxTargetKind.LEGACY_ITEM &&
+                        payloadFactory.fromJson(op.payload)?.status == targetStatus.name
+                }
+                if (sameLegacyTarget != null) {
+                    val hashOk =
+                        OutboxPayloadHasher.sha256Hex(sameLegacyTarget.payload) ==
+                            sameLegacyTarget.payloadHash
+                    if (!hashOk) {
+                        throw EnqueueException(
+                            AppError.Conflict(
+                                code = "PAYLOAD_HASH_MISMATCH",
+                                message = "Повреждён payloadHash legacy kitchen-операции",
+                            ),
+                            operationId = sameLegacyTarget.operationId,
+                            item = cached.toDomain(),
+                        )
+                    }
+                    return@withTransaction EnqueueOutcome(
+                        operationId = sameLegacyTarget.operationId,
+                        item = cached.toDomain(),
+                    )
+                }
+
                 val tipUnfinished = unfinished.lastOrNull()
                 val effectiveFrom = when {
                     tipUnfinished != null -> {
-                        val tipStatus = payloadFactory.fromJson(tipUnfinished.payload)?.status
+                        payloadFactory.fromJson(tipUnfinished.payload)?.status
                             ?.let { KitchenItemStatus.parse(it) }
                             ?: KitchenItemStatus.parse(cached.localDesiredStatus ?: cached.serverStatus)
-                        tipStatus
                     }
                     cached.localDesiredStatus != null ->
                         KitchenItemStatus.parse(cached.localDesiredStatus)
