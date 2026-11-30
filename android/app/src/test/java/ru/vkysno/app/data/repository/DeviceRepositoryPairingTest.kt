@@ -6,6 +6,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
@@ -13,6 +14,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import retrofit2.Response
 import ru.vkysno.app.core.database.RegisteredDeviceDao
@@ -22,9 +24,11 @@ import ru.vkysno.app.core.security.SecureDeviceTokenStore
 import ru.vkysno.app.data.remote.NetworkErrorMapper
 import ru.vkysno.app.data.remote.VkysnoApi
 import ru.vkysno.app.data.remote.dto.DeviceDto
+import ru.vkysno.app.data.remote.dto.HeartbeatRequestDto
 import ru.vkysno.app.data.remote.dto.PairDeviceResponseDto
 import ru.vkysno.app.domain.model.AppError
 import ru.vkysno.app.domain.repository.Result
+import java.io.IOException
 
 class DeviceRepositoryPairingTest {
 
@@ -229,17 +233,82 @@ class DeviceRepositoryPairingTest {
     @Test
     fun `clearRegistration propagates cancellation and skips later stages`() = runTest {
         stubCommonFlows()
-        coEvery { dao.clear() } throws kotlinx.coroutines.CancellationException("cancelled")
+        coEvery { dao.clear() } throws CancellationException("cancelled")
 
         try {
             repository().clearRegistration()
-            org.junit.Assert.fail("expected CancellationException")
-        } catch (_: kotlinx.coroutines.CancellationException) {
+            fail("expected CancellationException")
+        } catch (_: CancellationException) {
             // expected
         }
 
         coVerify(exactly = 1) { dao.clear() }
         coVerify(exactly = 0) { tokenStore.clear() }
         coVerify(exactly = 0) { preferences.clearRegistrationData() }
+    }
+
+    @Test
+    fun `checkHealth propagates CancellationException`() = runTest {
+        stubCommonFlows()
+        coEvery { api.health() } throws CancellationException("cancelled")
+
+        try {
+            repository().checkHealth()
+            fail("expected CancellationException")
+        } catch (_: CancellationException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun `pairDevice propagates CancellationException from API`() = runTest {
+        stubCommonFlows()
+        coEvery { api.pairDevice(any()) } throws CancellationException("cancelled")
+
+        try {
+            repository().pairDevice("AB12-CD34", "Kitchen Hot 1")
+            fail("expected CancellationException")
+        } catch (_: CancellationException) {
+            // expected
+        }
+        coVerify(exactly = 0) { tokenStore.saveToken(any()) }
+    }
+
+    @Test
+    fun `pairDevice propagates CancellationException during token persist`() = runTest {
+        stubCommonFlows()
+        coEvery { api.pairDevice(any()) } returns Response.success(successPairResponse())
+        coEvery { tokenStore.saveToken(any()) } throws CancellationException("cancelled")
+
+        try {
+            repository().pairDevice("AB12-CD34", "Kitchen Hot 1")
+            fail("expected CancellationException")
+        } catch (_: CancellationException) {
+            // expected
+        }
+        coVerify(exactly = 0) { tokenStore.clear() }
+        coVerify(exactly = 0) { dao.clear() }
+    }
+
+    @Test
+    fun `sendHeartbeat propagates CancellationException`() = runTest {
+        stubCommonFlows()
+        coEvery { api.heartbeat(any<HeartbeatRequestDto>()) } throws CancellationException("cancelled")
+
+        try {
+            repository().sendHeartbeat()
+            fail("expected CancellationException")
+        } catch (_: CancellationException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun `checkHealth maps ordinary network errors to Failure`() = runTest {
+        stubCommonFlows()
+        coEvery { api.health() } throws IOException("offline")
+
+        val result = repository().checkHealth()
+        assertTrue(result is Result.Failure)
     }
 }

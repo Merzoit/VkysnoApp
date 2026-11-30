@@ -76,12 +76,12 @@ class BootViewModel @Inject constructor(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (t: Throwable) {
+            } catch (e: Exception) {
                 reconciliation.update {
                     ReconciliationState(
                         completed = false,
                         failed = true,
-                        errorMessage = t.message
+                        errorMessage = e.message
                             ?: "Не удалось проверить локальную регистрацию",
                     )
                 }

@@ -89,8 +89,10 @@ class DeviceRepositoryImpl @Inject constructor(
                     checkedAtIso = checkedAt,
                 ),
             )
-        } catch (t: Throwable) {
-            Result.Failure(errorMapper.fromThrowable(t))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.Failure(errorMapper.fromThrowable(e))
         }
     }
 
@@ -122,16 +124,19 @@ class DeviceRepositoryImpl @Inject constructor(
                 tokenStore.saveToken(token)
                 deviceDao.upsert(entity)
                 preferences.setDeviceAuthRevoked(false)
-            } catch (_: Throwable) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
                 // Compensating cleanup — never leave isPaired=true without a snapshot.
-                runCatching { tokenStore.clear() }
-                runCatching { deviceDao.clear() }
+                clearAfterFailedPersist()
                 return Result.Failure(AppError.TokenPersistFailed)
             }
 
             Result.Success(entity.toDomain())
-        } catch (t: Throwable) {
-            Result.Failure(errorMapper.fromThrowable(t))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.Failure(errorMapper.fromThrowable(e))
         }
     }
 
@@ -152,11 +157,13 @@ class DeviceRepositoryImpl @Inject constructor(
             }
             preferences.setLastHealthCheckAt(Instant.now().toString())
             Result.Success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: TokenDecryptionException) {
             markAuthRevoked()
             Result.Failure(AppError.Unauthorized)
-        } catch (t: Throwable) {
-            Result.Failure(errorMapper.fromThrowable(t))
+        } catch (e: Exception) {
+            Result.Failure(errorMapper.fromThrowable(e))
         }
     }
 
@@ -167,24 +174,24 @@ class DeviceRepositoryImpl @Inject constructor(
             deviceDao.clear()
         } catch (e: CancellationException) {
             throw e
-        } catch (t: Throwable) {
-            failures += "room: ${t.javaClass.simpleName}"
+        } catch (e: Exception) {
+            failures += "room: ${e.javaClass.simpleName}"
         }
 
         try {
             tokenStore.clear()
         } catch (e: CancellationException) {
             throw e
-        } catch (t: Throwable) {
-            failures += "token: ${t.javaClass.simpleName}"
+        } catch (e: Exception) {
+            failures += "token: ${e.javaClass.simpleName}"
         }
 
         try {
             preferences.clearRegistrationData()
         } catch (e: CancellationException) {
             throw e
-        } catch (t: Throwable) {
-            failures += "prefs: ${t.javaClass.simpleName}"
+        } catch (e: Exception) {
+            failures += "prefs: ${e.javaClass.simpleName}"
         }
 
         return if (failures.isEmpty()) {
@@ -210,6 +217,23 @@ class DeviceRepositoryImpl @Inject constructor(
 
     override suspend fun markAuthRevoked() {
         preferences.setDeviceAuthRevoked(true)
+    }
+
+    private suspend fun clearAfterFailedPersist() {
+        try {
+            tokenStore.clear()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Best-effort cleanup of the other store continues below.
+        }
+        try {
+            deviceDao.clear()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Best-effort; caller still reports TokenPersistFailed.
+        }
     }
 }
 
