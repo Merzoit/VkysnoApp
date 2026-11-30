@@ -66,6 +66,7 @@ Users/roles, JWT, **pairing codes**, devices, revoke, heartbeat, RBAC, audit ske
 ### Этап 2 — Android base (4–6 д)
 
 Compose, Room, outbox skeleton, login, **pair screen**, connection status, SyncManager stub.  
+**Приёмка (Android Foundation 5.1 — выполнено):** Gradle-проект, server URL + health, pairing + Keystore Device Token, AuthInterceptor, heartbeat foundation, Room snapshot устройства, тесты и `android/README.md`. Outbox/SyncManager/операторский UI — следующие этапы.  
 **Зависит от:** этап 1.
 
 ### Этап 3 — Меню (4–6 д)

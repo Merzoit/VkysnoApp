@@ -1,0 +1,25 @@
+package ru.vkysno.app.domain.repository
+
+import kotlinx.coroutines.flow.Flow
+import ru.vkysno.app.domain.model.AppError
+import ru.vkysno.app.domain.model.HealthStatus
+import ru.vkysno.app.domain.model.RegisteredDevice
+
+sealed class Result<out T> {
+    data class Success<T>(val data: T) : Result<T>()
+    data class Failure(val error: AppError) : Result<Nothing>()
+}
+
+interface DeviceRepository {
+    val registeredDevice: Flow<RegisteredDevice?>
+    val serverBaseUrl: Flow<String?>
+    val lastHealthCheckAt: Flow<String?>
+    val isPaired: Flow<Boolean>
+
+    suspend fun saveServerBaseUrl(url: String)
+    suspend fun checkHealth(): Result<HealthStatus>
+    suspend fun pairDevice(code: String, deviceName: String): Result<RegisteredDevice>
+    suspend fun sendHeartbeat(): Result<Unit>
+    suspend fun clearRegistration()
+    suspend fun getOrCreateDeviceUuid(): String
+}

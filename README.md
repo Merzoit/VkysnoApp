@@ -8,13 +8,13 @@
 |------|------------|
 | Backend | Python 3.12, Django, DRF, Django Channels |
 | DB / broker | PostgreSQL 16, Redis 7 |
-| Android | Kotlin, Jetpack Compose, Room (этап 2+) |
+| Android | Kotlin, Jetpack Compose, Hilt, Room, DataStore |
 | Deploy | Docker Compose на Mini PC / LAN |
 
 ## Текущий статус
 
-**Kitchen realtime foundation:** WebSocket `/ws/v1/kitchen/` + REST kitchen API (станции HOT/COLD/GRILL).  
-Ранее: Orders foundation, menu foundation, этап 0–1 + hardening.
+**Android Foundation (этап 5.1):** проект в `android/` — настройка сервера, pairing, Keystore Device Token, heartbeat, Room skeleton.  
+Ранее: Kitchen realtime/API, Orders, menu, этап 0–1 + hardening.
 
 Спецификация: `PROJECT_SPEC.md` **v2.2**
 
@@ -113,8 +113,10 @@ VkysnoApp/
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── docs/
-└── android/             # этап 2+
+└── android/             # Android Foundation (pairing, health, heartbeat)
 ```
+
+Android: см. [android/README.md](android/README.md).
 
 ## Принципы
 
