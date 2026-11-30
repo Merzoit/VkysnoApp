@@ -51,7 +51,7 @@ INSTALLED_APPS = [
     "apps.core",
     "apps.accounts",
     "apps.devices",
-    "apps.menu",
+    "apps.menu.apps.MenuConfig",
     "apps.orders",
     "apps.kitchen",
     "apps.payments",

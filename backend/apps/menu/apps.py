@@ -6,3 +6,6 @@ class MenuConfig(AppConfig):
     name = "apps.menu"
     label = "menu"
     verbose_name = "Menu"
+
+    def ready(self) -> None:
+        from apps.menu import signals  # noqa: F401

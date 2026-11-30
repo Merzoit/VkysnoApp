@@ -6,7 +6,8 @@ from apps.menu.models import MenuCategory, Product
 
 
 class ProductSerializer(serializers.ModelSerializer):
-    kitchen_station_code = serializers.CharField(source="kitchen_station.code", read_only=True)
+    kitchen_station_code = serializers.SerializerMethodField()
+    kitchen_station_codes = serializers.SerializerMethodField()
     category_id = serializers.UUIDField(source="category.id", read_only=True)
 
     class Meta:
@@ -19,6 +20,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "price",
             "image_url",
             "kitchen_station_code",
+            "kitchen_station_codes",
             "prep_time_minutes",
             "sort_order",
             "is_active",
@@ -26,6 +28,13 @@ class ProductSerializer(serializers.ModelSerializer):
             "version",
             "updated_at",
         )
+
+    def get_kitchen_station_codes(self, obj: Product) -> list[str]:
+        return obj.station_codes()
+
+    def get_kitchen_station_code(self, obj: Product) -> str | None:
+        codes = obj.station_codes()
+        return codes[0] if codes else None
 
 
 class MenuCategorySerializer(serializers.ModelSerializer):

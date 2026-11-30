@@ -4,6 +4,8 @@ from apps.kitchen.views import (
     KitchenItemDetailView,
     KitchenItemStatusView,
     KitchenOrderItemsView,
+    KitchenTaskDetailView,
+    KitchenTaskStatusView,
 )
 
 urlpatterns = [
@@ -13,5 +15,11 @@ urlpatterns = [
         "items/<uuid:item_id>/status/",
         KitchenItemStatusView.as_view(),
         name="kitchen-item-status",
+    ),
+    path("tasks/<uuid:task_id>/", KitchenTaskDetailView.as_view(), name="kitchen-task-detail"),
+    path(
+        "tasks/<uuid:task_id>/status/",
+        KitchenTaskStatusView.as_view(),
+        name="kitchen-task-status",
     ),
 ]

@@ -12,9 +12,9 @@ from apps.kitchen.exceptions import (
     KitchenStateError,
     KitchenValidationError,
 )
-from apps.kitchen.models import KitchenStatusIdempotencyReceipt
+from apps.kitchen.models import KitchenStatusIdempotencyReceipt, KitchenTask
+from apps.kitchen.services.aggregation import aggregate_item_status, recompute_cooking_status
 from apps.orders.models import (
-    CookingStatus,
     Order,
     OrderEvent,
     OrderEventType,
@@ -32,41 +32,10 @@ ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
 ACTIVE_LIST_STATUSES = (OrderItemStatus.NEW, OrderItemStatus.PREPARING)
 
 
-def recompute_cooking_status(item_statuses: list[str]) -> str:
-    """
-    Aggregate order cooking status from item statuses.
-
-    - all NEW → NEW
-    - any PREPARING → IN_PROGRESS
-    - all terminal and at least one READY → READY
-    - all CANCELLED → CANCELLED
-    - mix of NEW and terminal without PREPARING → IN_PROGRESS (work started/partial)
-    """
-    if not item_statuses:
-        return CookingStatus.NEW
-
-    statuses = set(item_statuses)
-    if statuses == {OrderItemStatus.NEW}:
-        return CookingStatus.NEW
-    if statuses == {OrderItemStatus.CANCELLED}:
-        return CookingStatus.CANCELLED
-    if OrderItemStatus.PREPARING in statuses:
-        return CookingStatus.IN_PROGRESS
-
-    terminal = {OrderItemStatus.READY, OrderItemStatus.CANCELLED}
-    if statuses <= terminal and OrderItemStatus.READY in statuses:
-        return CookingStatus.READY
-
-    if OrderItemStatus.NEW in statuses and statuses - {OrderItemStatus.NEW}:
-        return CookingStatus.IN_PROGRESS
-
-    return CookingStatus.IN_PROGRESS
-
-
-def _hash_status_request(*, operation_id, item_id, status: str) -> str:
+def _hash_status_request(*, operation_id, task_id, status: str) -> str:
     normalized = {
         "operation_id": str(operation_id),
-        "item_id": str(item_id),
+        "task_id": str(task_id),
         "status": status,
     }
     raw = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
@@ -74,10 +43,10 @@ def _hash_status_request(*, operation_id, item_id, status: str) -> str:
 
 
 class KitchenStatusService:
-    def list_items(self, *, device, status: str | None = None):
+    def list_tasks(self, *, device, status: str | None = None):
         station = self._require_station(device)
         qs = (
-            OrderItem.objects.select_related("order")
+            KitchenTask.objects.select_related("order_item", "order_item__order", "kitchen_station")
             .filter(kitchen_station_snapshot_code=station.code)
             .order_by("created_at", "id")
         )
@@ -92,55 +61,61 @@ class KitchenStatusService:
             qs = qs.filter(status__in=ACTIVE_LIST_STATUSES)
         return station, qs
 
-    def get_item(self, item_id: UUID, *, device) -> OrderItem:
+    # Compat aliases used by older call sites / tests during transition.
+    def list_items(self, *, device, status: str | None = None):
+        return self.list_tasks(device=device, status=status)
+
+    def get_task(self, task_or_item_id: UUID, *, device) -> KitchenTask:
         station = self._require_station(device)
-        item = (
-            OrderItem.objects.select_related("order")
-            .filter(pk=item_id, kitchen_station_snapshot_code=station.code)
-            .first()
-        )
-        if item is None:
+        task = self._resolve_task_for_station(task_or_item_id, station)
+        if task is None:
             raise KitchenItemNotFoundError()
-        return item
+        return task
+
+    def get_item(self, item_id: UUID, *, device) -> KitchenTask:
+        """Backward-compatible name: returns the station-scoped KitchenTask."""
+        return self.get_task(item_id, device=device)
 
     def update_status(
         self,
-        item_id: UUID,
+        task_or_item_id: UUID,
         *,
         status: str,
         operation_id: UUID,
         user,
         device,
-    ) -> OrderItem:
+    ) -> KitchenTask:
         if status not in OrderItemStatus.values:
             raise KitchenValidationError("Unknown target status", details={"status": status})
 
         station = self._require_station(device)
-        request_hash = _hash_status_request(
-            operation_id=operation_id, item_id=item_id, status=status
-        )
+        task_hint = self._resolve_task_for_station(task_or_item_id, station)
 
         existing = KitchenStatusIdempotencyReceipt.objects.filter(
             operation_id=operation_id
-        ).first()
+        ).select_related("kitchen_task", "order_item").first()
         if existing is not None:
-            return self._resolve_receipt(existing, request_hash, station)
+            self._assert_receipt_hash(
+                existing,
+                operation_id=operation_id,
+                status=status,
+                task_hint=task_hint,
+                url_id=task_or_item_id,
+            )
+            return self._task_from_receipt(existing, station)
+
+        if task_hint is None:
+            raise KitchenItemNotFoundError()
 
         try:
             with transaction.atomic():
-                bare = (
-                    OrderItem.objects.only("id", "order_id", "kitchen_station_snapshot_code")
-                    .filter(pk=item_id)
-                    .first()
+                task = self._resolve_task_for_station(task_or_item_id, station, for_update=True)
+                if task is None:
+                    raise KitchenItemNotFoundError()
+
+                request_hash = _hash_status_request(
+                    operation_id=operation_id, task_id=task.id, status=status
                 )
-                if bare is None or bare.kitchen_station_snapshot_code != station.code:
-                    raise KitchenItemNotFoundError()
-
-                order = Order.objects.select_for_update().get(pk=bare.order_id)
-                item = OrderItem.objects.select_for_update().select_related("order").get(pk=item_id)
-
-                if item.kitchen_station_snapshot_code != station.code:
-                    raise KitchenItemNotFoundError()
 
                 # Re-check receipt under the transaction after locks (race window).
                 existing = (
@@ -149,28 +124,57 @@ class KitchenStatusService:
                     .first()
                 )
                 if existing is not None:
-                    return self._resolve_receipt(existing, request_hash, station)
+                    self._assert_receipt_hash(
+                        existing,
+                        operation_id=operation_id,
+                        status=status,
+                        task_hint=task,
+                        url_id=task_or_item_id,
+                    )
+                    return self._task_from_receipt(existing, station)
+
+                order = Order.objects.select_for_update().get(pk=task.order_item.order_id)
+                item = OrderItem.objects.select_for_update().get(pk=task.order_item_id)
+                # Do not select_related nullable kitchen_station under FOR UPDATE (Postgres).
+                task = (
+                    KitchenTask.objects.select_for_update()
+                    .select_related("order_item", "order_item__order")
+                    .get(pk=task.pk)
+                )
+
+                if task.kitchen_station_snapshot_code != station.code:
+                    raise KitchenItemNotFoundError()
 
                 status_changed = False
-                previous = item.status
+                previous = task.status
 
-                if item.status != status:
-                    allowed = ALLOWED_TRANSITIONS.get(item.status, frozenset())
+                if task.status != status:
+                    allowed = ALLOWED_TRANSITIONS.get(task.status, frozenset())
                     if status not in allowed:
                         raise KitchenStateError(
                             "Status transition is not allowed",
-                            details={"from": item.status, "to": status},
+                            details={"from": task.status, "to": status},
                         )
-                    item.status = status
-                    item.save(update_fields=["status"])
+                    task.status = status
+                    task.save(update_fields=["status", "updated_at"])
                     status_changed = True
 
-                    sibling_statuses = list(
+                    sibling_task_statuses = list(
+                        KitchenTask.objects.filter(order_item_id=item.id).values_list(
+                            "status", flat=True
+                        )
+                    )
+                    new_item_status = aggregate_item_status(sibling_task_statuses)
+                    if item.status != new_item_status:
+                        item.status = new_item_status
+                        item.save(update_fields=["status"])
+
+                    sibling_item_statuses = list(
                         OrderItem.objects.filter(order_id=order.id).values_list(
                             "status", flat=True
                         )
                     )
-                    new_cooking = recompute_cooking_status(sibling_statuses)
+                    new_cooking = recompute_cooking_status(sibling_item_statuses)
                     if order.cooking_status != new_cooking:
                         order.cooking_status = new_cooking
                         order.save(update_fields=["cooking_status", "updated_at"])
@@ -181,10 +185,13 @@ class KitchenStatusService:
                         operation_id=operation_id,
                         request_hash=request_hash,
                         payload={
+                            "task_id": str(task.id),
                             "item_id": str(item.id),
+                            "order_item_id": str(item.id),
                             "from_status": previous,
                             "to_status": status,
                             "station": station.code,
+                            "item_status": item.status,
                             "order_cooking_status": order.cooking_status,
                         },
                         actor_user=user,
@@ -192,56 +199,142 @@ class KitchenStatusService:
                     )
                     from apps.kitchen.realtime.publisher import KitchenRealtimePublisher
 
-                    KitchenRealtimePublisher().schedule_item_status_changed(
-                        order=order, item=item
+                    KitchenRealtimePublisher().schedule_task_status_changed(
+                        order=order, task=task
                     )
 
                 KitchenStatusIdempotencyReceipt.objects.create(
                     operation_id=operation_id,
                     request_hash=request_hash,
-                    order_item=item,
+                    order_item_id=task.order_item_id,
+                    kitchen_task=task,
                     target_status=status,
                     status_changed=status_changed,
                     actor_user=user,
                     actor_device=device,
                 )
-                return self._reload_item(item.pk)
+                return self._reload_task(task.pk)
         except IntegrityError:
             existing = KitchenStatusIdempotencyReceipt.objects.filter(
                 operation_id=operation_id
             ).first()
             if existing is None:
                 raise
-            return self._resolve_receipt(existing, request_hash, station)
+            self._assert_receipt_hash(
+                existing,
+                operation_id=operation_id,
+                status=status,
+                task_hint=task_hint,
+                url_id=task_or_item_id,
+            )
+            return self._task_from_receipt(existing, station)
 
-    def _resolve_receipt(
+    def _legacy_item_hash(self, *, operation_id, item_id, status: str) -> str:
+        raw = json.dumps(
+            {
+                "operation_id": str(operation_id),
+                "item_id": str(item_id),
+                "status": status,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _assert_receipt_hash(
         self,
         receipt: KitchenStatusIdempotencyReceipt,
-        request_hash: str,
-        station,
-    ) -> OrderItem:
+        *,
+        operation_id: UUID,
+        status: str,
+        task_hint: KitchenTask | None,
+        url_id: UUID,
+    ) -> None:
+        """
+        Compare receipt hash to hashes derived from *this request's target*.
+
+        Do not include receipt.kitchen_task_id in candidates — that would make any
+        same-status replay succeed even when aimed at a different station/item.
+        """
         stored = receipt.request_hash or ""
-        if not stored or stored != request_hash:
+        candidates: set[str] = {
+            self._legacy_item_hash(operation_id=operation_id, item_id=url_id, status=status),
+        }
+        if task_hint is not None:
+            candidates.add(
+                _hash_status_request(
+                    operation_id=operation_id, task_id=task_hint.id, status=status
+                )
+            )
+            candidates.add(
+                self._legacy_item_hash(
+                    operation_id=operation_id,
+                    item_id=task_hint.order_item_id,
+                    status=status,
+                )
+            )
+        if not stored or stored not in candidates:
             raise KitchenIdempotencyConflictError(
                 details={
                     "operation_id": str(receipt.operation_id),
                     "reason": "missing_or_mismatched_request_hash",
                 }
             )
-        item = (
-            OrderItem.objects.select_related("order")
-            .filter(
-                pk=receipt.order_item_id,
-                kitchen_station_snapshot_code=station.code,
-            )
-            .first()
-        )
-        if item is None:
-            raise KitchenItemNotFoundError()
-        return item
 
-    def _reload_item(self, item_id: UUID) -> OrderItem:
-        return OrderItem.objects.select_related("order").get(pk=item_id)
+    def _task_from_receipt(
+        self, receipt: KitchenStatusIdempotencyReceipt, station
+    ) -> KitchenTask:
+        task = None
+        if receipt.kitchen_task_id:
+            task = (
+                KitchenTask.objects.select_related("order_item", "order_item__order")
+                .filter(
+                    pk=receipt.kitchen_task_id,
+                    kitchen_station_snapshot_code=station.code,
+                )
+                .first()
+            )
+        if task is None:
+            task = (
+                KitchenTask.objects.select_related("order_item", "order_item__order")
+                .filter(
+                    order_item_id=receipt.order_item_id,
+                    kitchen_station_snapshot_code=station.code,
+                )
+                .first()
+            )
+        if task is None:
+            raise KitchenItemNotFoundError()
+        return task
+
+    def _resolve_task_for_station(self, task_or_item_id: UUID, station, *, for_update: bool = False):
+        """
+        Resolve KitchenTask by task UUID, or by OrderItem UUID scoped to device station.
+
+        Multi-station: HOT device + order_item_id updates only the HOT task (never COLD).
+        """
+        # Avoid select_related(nullable kitchen_station) with FOR UPDATE on Postgres.
+        qs = KitchenTask.objects.select_related("order_item", "order_item__order")
+        if for_update:
+            qs = qs.select_for_update()
+
+        by_task = qs.filter(
+            pk=task_or_item_id,
+            kitchen_station_snapshot_code=station.code,
+        ).first()
+        if by_task is not None:
+            return by_task
+
+        return qs.filter(
+            order_item_id=task_or_item_id,
+            kitchen_station_snapshot_code=station.code,
+        ).first()
+
+    def _reload_task(self, task_id: UUID) -> KitchenTask:
+        return KitchenTask.objects.select_related(
+            "order_item", "order_item__order", "kitchen_station"
+        ).get(pk=task_id)
 
     def _require_station(self, device):
         station = getattr(device, "kitchen_station", None)
@@ -251,3 +344,13 @@ class KitchenStatusService:
                 details={},
             )
         return station
+
+
+# Re-export for existing imports (tests, __init__).
+__all__ = [
+    "ALLOWED_TRANSITIONS",
+    "ACTIVE_LIST_STATUSES",
+    "KitchenStatusService",
+    "aggregate_item_status",
+    "recompute_cooking_status",
+]

@@ -804,6 +804,12 @@ PAIRING_REJECTED stage=code_check reason=code_expired pairing_id=… device_id=�
 - Параллельная отправка Outbox.
 - Удаление ручного flush из UseCase.
 
+### Stage 7.0 backend note (Android Outbox — later)
+
+Backend now models per-station work as `KitchenTask`. Kitchen HTTP list/status are task-centric; `POST /kitchen/items/<id>/status/` still resolves `OrderItem` id **scoped to the device station** (safe for multi-station).
+
+**Android (not in this stage):** Outbox `KITCHEN_ITEM_STATUS` should eventually store `task_id` (or station-scoped identity), enqueue one op per task, and keep `dependsOn` chains per station. Until then, single-station dishes remain compatible via item id + device station. Do not change Room / SyncEngine / WorkManager in 7.0.
+
 ---
 
 ## 12. Открытые вопросы и расхождения docs ↔ код

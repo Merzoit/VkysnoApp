@@ -6,7 +6,7 @@ from rest_framework.views import APIView
 
 from apps.kitchen.exceptions import KitchenDomainError
 from apps.kitchen.permissions import IsKitchenWithStationDevice
-from apps.kitchen.serializers import KitchenItemSerializer, KitchenStatusUpdateSerializer
+from apps.kitchen.serializers import KitchenStatusUpdateSerializer, KitchenTaskSerializer
 from apps.kitchen.services.status import KitchenStatusService
 
 
@@ -24,11 +24,13 @@ def _error_response(exc: KitchenDomainError) -> Response:
 
 
 class KitchenOrderItemsView(APIView):
+    """List KitchenTasks for the device's station (key remains kitchen/orders/)."""
+
     permission_classes = [IsKitchenWithStationDevice]
 
     def get(self, request):
         try:
-            station, qs = KitchenStatusService().list_items(
+            station, qs = KitchenStatusService().list_tasks(
                 device=request.device,
                 status=request.query_params.get("status"),
             )
@@ -37,20 +39,26 @@ class KitchenOrderItemsView(APIView):
         return Response(
             {
                 "station": station.code,
-                "items": KitchenItemSerializer(qs, many=True).data,
+                "items": KitchenTaskSerializer(qs, many=True).data,
             }
         )
 
 
 class KitchenItemDetailView(APIView):
+    """
+    Detail by KitchenTask id or OrderItem id (station-scoped).
+
+    Multi-station: OrderItem id resolves only the task for this device's station.
+    """
+
     permission_classes = [IsKitchenWithStationDevice]
 
     def get(self, request, item_id):
         try:
-            item = KitchenStatusService().get_item(item_id, device=request.device)
+            task = KitchenStatusService().get_task(item_id, device=request.device)
         except KitchenDomainError as exc:
             return _error_response(exc)
-        return Response(KitchenItemSerializer(item).data)
+        return Response(KitchenTaskSerializer(task).data)
 
 
 class KitchenItemStatusView(APIView):
@@ -60,7 +68,7 @@ class KitchenItemStatusView(APIView):
         serializer = KitchenStatusUpdateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         try:
-            item = KitchenStatusService().update_status(
+            task = KitchenStatusService().update_status(
                 item_id,
                 status=serializer.validated_data["status"],
                 operation_id=serializer.validated_data["operation_id"],
@@ -69,4 +77,18 @@ class KitchenItemStatusView(APIView):
             )
         except KitchenDomainError as exc:
             return _error_response(exc)
-        return Response(KitchenItemSerializer(item).data, status=status.HTTP_200_OK)
+        return Response(KitchenTaskSerializer(task).data, status=status.HTTP_200_OK)
+
+
+class KitchenTaskDetailView(KitchenItemDetailView):
+    """Explicit /tasks/<task_id>/ alias."""
+
+    def get(self, request, task_id):
+        return super().get(request, task_id)
+
+
+class KitchenTaskStatusView(KitchenItemStatusView):
+    """Explicit /tasks/<task_id>/status/ alias."""
+
+    def post(self, request, task_id):
+        return super().post(request, task_id)

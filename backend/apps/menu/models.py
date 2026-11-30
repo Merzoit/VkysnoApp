@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 
+from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
 from django.db import models
 
@@ -55,6 +56,16 @@ class Product(models.Model):
         KitchenStation,
         on_delete=models.PROTECT,
         related_name="products",
+        help_text=(
+            "Legacy primary station (compat). Prefer kitchen_stations M2M. "
+            "Kept in sync as the first station by sort_order/code."
+        ),
+    )
+    kitchen_stations = models.ManyToManyField(
+        KitchenStation,
+        related_name="menu_products",
+        blank=True,
+        help_text="All stations that must prepare this dish (independent KitchenTasks).",
     )
     prep_time_minutes = models.PositiveIntegerField(null=True, blank=True)
     sort_order = models.PositiveIntegerField(default=0, db_index=True)
@@ -82,3 +93,34 @@ class Product(models.Model):
     def price_display(self) -> str:
         rubles, kopecks = divmod(self.price, 100)
         return f"{rubles}.{kopecks:02d}"
+
+    def ordered_kitchen_stations(self) -> list[KitchenStation]:
+        """Stable station list for API and order creation (sort_order, code)."""
+        stations = list(self.kitchen_stations.all().order_by("sort_order", "code"))
+        if stations:
+            return stations
+        if self.kitchen_station_id is not None:
+            return [self.kitchen_station]
+        return []
+
+    def station_codes(self) -> list[str]:
+        return [s.code for s in self.ordered_kitchen_stations()]
+
+    def clean(self) -> None:
+        super().clean()
+        # M2M may be unset during early ModelForm construction; enforce when set.
+        if self.pk is not None:
+            codes = self.station_codes()
+            if self.is_active and not codes:
+                raise ValidationError(
+                    {"kitchen_stations": "Active product requires at least one kitchen station."}
+                )
+            inactive = [
+                s.code
+                for s in self.kitchen_stations.all()
+                if not s.is_active
+            ]
+            if inactive:
+                raise ValidationError(
+                    {"kitchen_stations": f"Inactive stations are not allowed: {', '.join(inactive)}"}
+                )

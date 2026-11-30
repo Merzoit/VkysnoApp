@@ -124,26 +124,47 @@ DRAFT (local)
 
 ---
 
-## 9. Split по кухне
+## 9. Split по кухне (Stage 7.0 — multi-station)
 
-Каждый item → station из snapshot/FK.  
-События уходят на HOT / COLD / GRILL отдельно.  
+Один `OrderItem` (коммерческая позиция) может порождать **несколько** независимых `KitchenTask` — по одной на каждую станцию из `Product.kitchen_stations` (M2M).
+
+Пример: «Салат» → HOT + COLD ⇒ 1 OrderItem + 2 KitchenTask.
+
+- Создание задач атомарно в той же транзакции, что и заказ.
+- WebSocket: каждая станция получает только свои задачи (`kitchen_station_{id}`).
+- Legacy `OrderItem.kitchen_station` / `kitchen_station_snapshot_code` — primary (первая по `sort_order`) для совместимости Android; не удалены.
+- Клиентский `client_snapshot.kitchen_station_code` должен входить в набор станций продукта; сервер всё равно создаёт задачи по актуальному M2M из БД.
+
 Для оператора заказ остаётся единым.
 
 ---
 
 ## 10. Статусы
 
-**Item (kitchen foundation):**  
+**KitchenTask (источник истины на кухне):**
 
 ```text
 NEW → PREPARING | CANCELLED
 PREPARING → READY | CANCELLED
 ```
 
-**Order cooking (aggregate):** NEW · IN_PROGRESS · READY · CANCELLED — см. `API.md` §9 / `KitchenStatusService.recompute_cooking_status`.
+Задачи одной позиции независимы: HOT READY не меняет COLD.
 
-Kitchen API: станция только с device; чужие позиции → 404; `ITEM_STATUS_CHANGED` + idempotent `operation_id`.
+**OrderItem.status (агрегат задач):**
+- все NEW → NEW;
+- любой PREPARING → PREPARING;
+- **READY только если все задачи READY**;
+- все CANCELLED → CANCELLED;
+- смесь READY/NEW/CANCELLED → PREPARING (не готовность);
+- пустой список задач → NEW (никогда READY).
+
+**Order.cooking_status:** агрегат из статусов позиций (`recompute_cooking_status`) — NEW · IN_PROGRESS · READY · CANCELLED.
+
+Kitchen API:
+- список/деталь/статус работают с `KitchenTask`;
+- `GET/POST .../kitchen/items/<uuid>/` принимает **task id** или **order_item id** (только задача станции устройства);
+- `.../kitchen/tasks/<task_id>/` — явный контракт;
+- чужая станция → 404; `ITEM_STATUS_CHANGED` + idempotent `operation_id` (hash включает `task_id`).
 
 Изменения состава после кухни (`ITEM_ADDED` / quantity) — следующие этапы.
 

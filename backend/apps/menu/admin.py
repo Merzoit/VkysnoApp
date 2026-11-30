@@ -28,6 +28,7 @@ class ProductAdmin(admin.ModelAdmin):
     search_fields = ("name", "description")
     list_editable = ("sort_order", "is_active", "is_available")
     autocomplete_fields = ("category", "kitchen_station")
+    filter_horizontal = ("kitchen_stations",)
     ordering = ("category", "sort_order", "name")
 
     @admin.display(description="Price", ordering="price")

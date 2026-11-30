@@ -7,6 +7,7 @@ from uuid import UUID
 from django.db import IntegrityError, transaction
 from django.utils.dateparse import parse_datetime
 
+from apps.kitchen.models import KitchenTask
 from apps.menu.models import MenuCategory, Product
 from apps.orders.exceptions import (
     BonusRedeemRequiredError,
@@ -114,22 +115,40 @@ class OrderProcessingService:
                 )
                 order.save()
 
+                created_tasks: list[KitchenTask] = []
                 for item, line in zip(command.items, priced.lines, strict=True):
                     product = products[item.product_id]
-                    OrderItem.objects.create(
+                    stations = product.ordered_kitchen_stations()
+                    if not stations:
+                        raise ValidationDomainError(
+                            "Product has no kitchen stations",
+                            details={"product_id": str(product.id)},
+                        )
+                    primary = stations[0]
+                    order_item = OrderItem.objects.create(
                         id=item.id,
                         order=order,
                         product=product,
                         product_name_snapshot=product.name,
                         unit_price_snapshot=line.unit_price,
                         discount_snapshot=line.discount,
-                        kitchen_station_snapshot_code=product.kitchen_station.code,
-                        kitchen_station=product.kitchen_station,
+                        # Legacy single-station fields: primary station for Android/compat.
+                        kitchen_station_snapshot_code=primary.code,
+                        kitchen_station=primary,
                         menu_version_snapshot=product.version,
                         quantity=item.quantity,
                         status=OrderItemStatus.NEW,
                         comment=item.comment,
                     )
+                    for station in stations:
+                        created_tasks.append(
+                            KitchenTask.objects.create(
+                                order_item=order_item,
+                                kitchen_station=station,
+                                kitchen_station_snapshot_code=station.code,
+                                status=OrderItemStatus.NEW,
+                            )
+                        )
 
                 OrderEvent.objects.create(
                     order=order,
@@ -138,6 +157,7 @@ class OrderProcessingService:
                         "source": OrderSource.INTERNAL_OPERATOR,
                         "total": order.total,
                         "item_count": len(command.items),
+                        "kitchen_task_count": len(created_tasks),
                     },
                     actor_user=user,
                     actor_device=device,
@@ -148,14 +168,16 @@ class OrderProcessingService:
                         "created_by_device",
                         "payment_confirmed_by",
                     )
-                    .prefetch_related("items__kitchen_station", "events")
+                    .prefetch_related(
+                        "items__kitchen_station",
+                        "items__kitchen_tasks__kitchen_station",
+                        "events",
+                    )
                     .get(pk=order.pk)
                 )
                 from apps.kitchen.realtime.publisher import KitchenRealtimePublisher
 
-                KitchenRealtimePublisher().schedule_items_created(
-                    created, list(created.items.all())
-                )
+                KitchenRealtimePublisher().schedule_tasks_created(created, created_tasks)
                 return created
         except IntegrityError:
             existing = self._find_existing(command.order_id, command.operation_id)
@@ -183,6 +205,9 @@ class OrderProcessingService:
             order.items.exclude(status=OrderItemStatus.CANCELLED).update(
                 status=OrderItemStatus.CANCELLED
             )
+            KitchenTask.objects.filter(order_item__order_id=order.id).exclude(
+                status=OrderItemStatus.CANCELLED
+            ).update(status=OrderItemStatus.CANCELLED)
             OrderEvent.objects.create(
                 order=order,
                 event_type=OrderEventType.ORDER_CANCELLED,
@@ -266,6 +291,7 @@ class OrderProcessingService:
         product_ids = sorted({item.product_id for item in items}, key=str)
         qs = (
             Product.objects.select_related("kitchen_station", "category")
+            .prefetch_related("kitchen_stations")
             .select_for_update()
             .filter(id__in=product_ids)
             .order_by("id")
@@ -291,6 +317,11 @@ class OrderProcessingService:
             if not product.is_active or not product.is_available or not category.is_active:
                 raise ValidationDomainError(
                     "Product is not available for ordering",
+                    details={"product_id": str(product.id)},
+                )
+            if not product.ordered_kitchen_stations():
+                raise ValidationDomainError(
+                    "Product has no kitchen stations",
                     details={"product_id": str(product.id)},
                 )
         return products
@@ -322,14 +353,18 @@ class OrderProcessingService:
             server_name = product.name
             server_price = int(product.price)
             server_discount = 0
-            server_station = product.kitchen_station.code
+            server_station_codes = product.station_codes()
+            server_station = server_station_codes[0] if server_station_codes else ""
             server_version = int(product.version)
 
+            # Client still sends one kitchen_station_code (Android unchanged).
+            # Accept any code from the product's assigned station set.
+            station_ok = snap.kitchen_station_code in server_station_codes
             snapshot_mismatch = (
                 snap.product_name != server_name
                 or snap.unit_price != server_price
                 or snap.discount != server_discount
-                or snap.kitchen_station_code != server_station
+                or not station_ok
             )
             if snapshot_mismatch:
                 raise PriceConflictError(
@@ -347,6 +382,7 @@ class OrderProcessingService:
                             "unit_price": server_price,
                             "discount": server_discount,
                             "kitchen_station_code": server_station,
+                            "kitchen_station_codes": server_station_codes,
                         },
                     }
                 )

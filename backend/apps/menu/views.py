@@ -20,7 +20,7 @@ def _catalog_products_qs():
         is_active=True,
         is_available=True,
         category__is_active=True,
-    ).select_related("kitchen_station", "category")
+    ).select_related("kitchen_station", "category").prefetch_related("kitchen_stations")
 
 
 class MenuSnapshotView(APIView):

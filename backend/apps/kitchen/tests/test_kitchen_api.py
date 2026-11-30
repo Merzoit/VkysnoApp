@@ -204,7 +204,12 @@ def test_station_isolation(kitchen_hot, kitchen_cold, kitchen_grill, mixed_order
 
 @pytest.mark.django_db
 def test_list_hides_ready_and_cancelled_by_default(kitchen_hot, mixed_order):
+    from apps.kitchen.models import KitchenTask
+
     item = OrderItem.objects.get(order=mixed_order, kitchen_station_snapshot_code="HOT")
+    task = KitchenTask.objects.get(order_item=item, kitchen_station_snapshot_code="HOT")
+    task.status = OrderItemStatus.READY
+    task.save(update_fields=["status", "updated_at"])
     item.status = OrderItemStatus.READY
     item.save(update_fields=["status"])
     listing = kitchen_hot.get("/api/v1/kitchen/orders/").json()
