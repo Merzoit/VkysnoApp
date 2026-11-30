@@ -41,6 +41,7 @@ import ru.vkysno.app.core.database.LocalOrderSyncStatus
 import ru.vkysno.app.core.database.OutboxOperationEntity
 import ru.vkysno.app.core.database.OutboxOperationType
 import ru.vkysno.app.core.database.OutboxStatus
+import ru.vkysno.app.core.database.OutboxTargetKind
 import ru.vkysno.app.core.database.VkysnoDatabase
 import ru.vkysno.app.data.remote.NetworkErrorMapper
 import ru.vkysno.app.data.remote.VkysnoApi
@@ -167,25 +168,18 @@ class SyncEngineTest {
 
     @Test
     fun kitchenStatus_usesEndpointAndPayload() = runBlocking {
-        insertKitchenCache("item-9")
+        insertKitchenCache(taskId = "item-9")
         val payload = kitchenPayload("op-kit")
         insertOutbox(
             type = OutboxOperationType.KITCHEN_ITEM_STATUS,
             payload = payload,
             id = "op-kit",
             entityId = "item-9",
+            targetKind = OutboxTargetKind.KITCHEN_TASK,
         )
         val bodySlot = slot<KitchenStatusUpdateRequestDto>()
-        coEvery { api.updateKitchenItemStatus("item-9", capture(bodySlot)) } returns Response.success(
-            KitchenItemDto(
-                id = "item-9",
-                orderId = "ord-1",
-                orderNumber = 1,
-                productName = "Soup",
-                quantity = 1,
-                status = "PREPARING",
-                createdAt = "t",
-            ),
+        coEvery { api.updateKitchenTaskStatus("item-9", capture(bodySlot)) } returns Response.success(
+            kitchenTaskDto(taskId = "item-9", status = "PREPARING"),
         )
 
         engine.flush()
@@ -252,6 +246,7 @@ class SyncEngineTest {
             kitchenPayload("op-b"),
             id = "op-b",
             entityId = "item-1",
+            targetKind = OutboxTargetKind.KITCHEN_TASK,
         )
         coEvery { api.createOrder(any()) } returns Response.error(
             401,
@@ -260,7 +255,7 @@ class SyncEngineTest {
 
         val result = engine.flush()
         assertEquals(SyncResult.StopReason.AuthFailure, result.stoppedReason)
-        coVerify(exactly = 0) { api.updateKitchenItemStatus(any(), any()) }
+        coVerify(exactly = 0) { api.updateKitchenTaskStatus(any(), any()) }
         assertEquals(OutboxStatus.RETRY_WAIT, db.outboxDao().getById("op-a")!!.status)
         assertEquals(OutboxStatus.PENDING, db.outboxDao().getById("op-b")!!.status)
     }
@@ -299,14 +294,15 @@ class SyncEngineTest {
 
     @Test
     fun kitchenOrderStateError_noInfiniteRetry() = runBlocking {
-        insertKitchenCache("item-1")
+        insertKitchenCache(taskId = "item-1")
         insertOutbox(
             OutboxOperationType.KITCHEN_ITEM_STATUS,
             kitchenPayload("op-ose"),
             id = "op-ose",
             entityId = "item-1",
+            targetKind = OutboxTargetKind.KITCHEN_TASK,
         )
-        coEvery { api.updateKitchenItemStatus(any(), any()) } returns conflict("ORDER_STATE_ERROR")
+        coEvery { api.updateKitchenTaskStatus(any(), any()) } returns conflict("ORDER_STATE_ERROR")
         engine.flush()
         val op = db.outboxDao().getById("op-ose")!!
         assertEquals(OutboxStatus.CONFLICT, op.status)
@@ -459,24 +455,23 @@ class SyncEngineTest {
     @Test
     fun independentOps_sentSequentially() = runBlocking {
         insertLocalOrder(createOpId = "op-1")
-        insertKitchenCache("item-1")
+        insertKitchenCache(taskId = "item-1")
         insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-1"), id = "op-1", entityId = "ord-1")
         insertOutbox(
             OutboxOperationType.KITCHEN_ITEM_STATUS,
             kitchenPayload("op-2"),
             id = "op-2",
             entityId = "item-1",
+            targetKind = OutboxTargetKind.KITCHEN_TASK,
         )
         val order = mutableListOf<String>()
         coEvery { api.createOrder(any()) } answers {
             order += "create"
             Response.success(orderDto())
         }
-        coEvery { api.updateKitchenItemStatus(any(), any()) } answers {
+        coEvery { api.updateKitchenTaskStatus(any(), any()) } answers {
             order += "kitchen"
-            Response.success(
-                KitchenItemDto("item-1", "ord-1", 1, "X", 1, "", "PREPARING", "t"),
-            )
+            Response.success(kitchenTaskDto(taskId = "item-1", status = "PREPARING"))
         }
         engine.flush()
         assertEquals(listOf("create", "kitchen"), order)
@@ -661,15 +656,16 @@ class SyncEngineTest {
 
     @Test
     fun operationIdMismatch_kitchen_failsWithoutHttp() = runBlocking {
-        insertKitchenCache("item-1")
+        insertKitchenCache(taskId = "item-1")
         insertOutbox(
             OutboxOperationType.KITCHEN_ITEM_STATUS,
             kitchenPayload("wrong-kit"),
             id = "op-kit-mm",
             entityId = "item-1",
+            targetKind = OutboxTargetKind.KITCHEN_TASK,
         )
         engine.flush()
-        coVerify(exactly = 0) { api.updateKitchenItemStatus(any(), any()) }
+        coVerify(exactly = 0) { api.updateKitchenTaskStatus(any(), any()) }
         val op = db.outboxDao().getById("op-kit-mm")!!
         assertEquals(OutboxStatus.FAILED_FINAL, op.status)
         assertTrue(op.lastError!!.contains("PAYLOAD_OPERATION_ID_MISMATCH"))
@@ -683,6 +679,94 @@ class SyncEngineTest {
         coVerify(exactly = 0) { api.createOrder(any()) }
         assertEquals(OutboxStatus.FAILED_FINAL, db.outboxDao().getById("op-bad")!!.status)
         assertTrue(db.outboxDao().getById("op-bad")!!.lastError!!.contains("PAYLOAD_DECODE"))
+    }
+
+    @Test
+    fun kitchenTask_legacyItemUsesItemEndpoint() = runBlocking {
+        insertKitchenCache(taskId = "task-legacy", orderItemId = "oi-legacy", station = "HOT")
+        insertOutbox(
+            type = OutboxOperationType.KITCHEN_ITEM_STATUS,
+            payload = kitchenPayload("op-legacy"),
+            id = "op-legacy",
+            entityId = "oi-legacy",
+            targetKind = OutboxTargetKind.LEGACY_ITEM,
+        )
+        val bodySlot = slot<KitchenStatusUpdateRequestDto>()
+        coEvery { api.updateKitchenItemStatus("oi-legacy", capture(bodySlot)) } returns Response.success(
+            kitchenTaskDto(
+                taskId = "task-legacy",
+                orderItemId = "oi-legacy",
+                status = "PREPARING",
+                station = "HOT",
+            ),
+        )
+
+        engine.flush()
+
+        coVerify(exactly = 1) { api.updateKitchenItemStatus("oi-legacy", any()) }
+        coVerify(exactly = 0) { api.updateKitchenTaskStatus(any(), any()) }
+        assertEquals(OutboxStatus.CONFIRMED, db.outboxDao().getById("op-legacy")!!.status)
+        assertEquals(OutboxTargetKind.LEGACY_ITEM, db.outboxDao().getById("op-legacy")!!.targetKind)
+    }
+
+    @Test
+    fun kitchenTask_wrongTaskIdInResponse_notConfirmed() = runBlocking {
+        insertKitchenCache(taskId = "item-9")
+        insertOutbox(
+            type = OutboxOperationType.KITCHEN_ITEM_STATUS,
+            payload = kitchenPayload("op-mismatch"),
+            id = "op-mismatch",
+            entityId = "item-9",
+            targetKind = OutboxTargetKind.KITCHEN_TASK,
+        )
+        coEvery { api.updateKitchenTaskStatus(any(), any()) } returns Response.success(
+            kitchenTaskDto(taskId = "other-task", status = "PREPARING"),
+        )
+
+        engine.flush()
+
+        val op = db.outboxDao().getById("op-mismatch")!!
+        assertEquals(OutboxStatus.CONFLICT, op.status)
+        assertTrue(op.lastError!!.contains("KITCHEN_TASK_ID_MISMATCH"))
+    }
+
+    @Test
+    fun kitchenTask_hotAndColdIndependent() = runBlocking {
+        insertKitchenCache(taskId = "task-hot", orderItemId = "oi-multi", station = "HOT")
+        insertKitchenCache(taskId = "task-cold", orderItemId = "oi-multi", station = "COLD")
+        insertOutbox(
+            type = OutboxOperationType.KITCHEN_ITEM_STATUS,
+            payload = kitchenPayload("op-hot"),
+            id = "op-hot",
+            entityId = "task-hot",
+            targetKind = OutboxTargetKind.KITCHEN_TASK,
+        )
+        insertOutbox(
+            type = OutboxOperationType.KITCHEN_ITEM_STATUS,
+            payload = kitchenPayload("op-cold"),
+            id = "op-cold",
+            entityId = "task-cold",
+            targetKind = OutboxTargetKind.KITCHEN_TASK,
+        )
+        val called = mutableListOf<String>()
+        coEvery { api.updateKitchenTaskStatus(any(), any()) } answers {
+            val taskId = firstArg<String>()
+            called += taskId
+            Response.success(
+                kitchenTaskDto(
+                    taskId = taskId,
+                    orderItemId = "oi-multi",
+                    status = "PREPARING",
+                    station = if (taskId == "task-hot") "HOT" else "COLD",
+                ),
+            )
+        }
+
+        engine.flush()
+
+        assertEquals(setOf("task-hot", "task-cold"), called.toSet())
+        assertEquals(OutboxStatus.CONFIRMED, db.outboxDao().getById("op-hot")!!.status)
+        assertEquals(OutboxStatus.CONFIRMED, db.outboxDao().getById("op-cold")!!.status)
     }
 
     @Test
@@ -778,16 +862,22 @@ class SyncEngineTest {
         )
     }
 
-    private suspend fun insertKitchenCache(itemId: String, status: String = "NEW") {
+    private suspend fun insertKitchenCache(
+        taskId: String,
+        orderItemId: String = "oi-$taskId",
+        station: String = "HOT",
+        status: String = "NEW",
+    ) {
         db.kitchenItemDao().upsert(
             KitchenItemEntity(
-                itemId = itemId,
+                taskId = taskId,
+                orderItemId = orderItemId,
                 orderId = "ord-1",
                 orderNumber = 1,
                 productName = "Soup",
                 quantity = 1,
                 comment = "",
-                stationCode = "HOT",
+                stationCode = station,
                 serverStatus = status,
                 localDesiredStatus = "PREPARING",
                 createdAt = "t",
@@ -796,6 +886,24 @@ class SyncEngineTest {
             ),
         )
     }
+
+    private fun kitchenTaskDto(
+        taskId: String,
+        orderItemId: String = "oi-$taskId",
+        status: String,
+        station: String = "HOT",
+    ) = KitchenItemDto(
+        id = taskId,
+        taskId = taskId,
+        orderItemId = orderItemId,
+        orderId = "ord-1",
+        orderNumber = 1,
+        productName = "Soup",
+        quantity = 1,
+        status = status,
+        kitchenStationCode = station,
+        createdAt = "t",
+    )
 
     private suspend fun insertOutbox(
         type: OutboxOperationType,
@@ -806,6 +914,7 @@ class SyncEngineTest {
         status: OutboxStatus = OutboxStatus.PENDING,
         nextRetry: Long? = null,
         retryCount: Int = 0,
+        targetKind: OutboxTargetKind = OutboxTargetKind.LEGACY_ITEM,
     ) {
         db.outboxDao().insert(
             OutboxOperationEntity(
@@ -824,6 +933,7 @@ class SyncEngineTest {
                 nextRetryAtEpochMs = nextRetry,
                 status = status,
                 dependsOnOperationId = dependsOn,
+                targetKind = targetKind,
             ),
         )
     }

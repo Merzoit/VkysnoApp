@@ -13,14 +13,21 @@ enum class KitchenItemStatus {
     }
 }
 
+/**
+ * Domain view of a kitchen board row = one [KitchenTask].
+ *
+ * [id] is always the task UUID (never the commercial order-item UUID).
+ */
 data class KitchenItem(
     val id: String,
+    val orderItemId: String,
     val orderId: String,
     val orderNumber: Long,
     val productName: String,
     val quantity: Int,
     val comment: String,
     val status: KitchenItemStatus,
+    val stationCode: String,
     val createdAt: String,
 )
 
@@ -35,13 +42,14 @@ data class KitchenBoard(
 }
 
 data class KitchenStatusUpdateDraft(
-    val itemId: String,
+    val taskId: String,
     val targetStatus: KitchenItemStatus,
     val operationId: String,
 )
 
 /** In-flight status change kept for identical retries after unknown outcomes. */
 data class PendingKitchenStatusOp(
+    /** KitchenTask UUID (legacy in-memory ops may still use OrderItem UUID). */
     val itemId: String,
     val targetStatus: KitchenItemStatus,
     val operationId: String,

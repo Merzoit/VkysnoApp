@@ -11,26 +11,47 @@ import kotlinx.coroutines.flow.Flow
 @Dao
 abstract class KitchenItemDao {
 
-    @Query("SELECT * FROM kitchen_item_cache WHERE itemId = :itemId LIMIT 1")
-    abstract suspend fun getById(itemId: String): KitchenItemEntity?
+    @Query("SELECT * FROM kitchen_task_cache WHERE taskId = :taskId LIMIT 1")
+    abstract suspend fun getById(taskId: String): KitchenItemEntity?
 
-    @Query("SELECT * FROM kitchen_item_cache WHERE itemId = :itemId LIMIT 1")
-    abstract fun observeById(itemId: String): Flow<KitchenItemEntity?>
+    @Query("SELECT * FROM kitchen_task_cache WHERE taskId = :taskId LIMIT 1")
+    abstract fun observeById(taskId: String): Flow<KitchenItemEntity?>
 
     @Query(
         """
-        SELECT * FROM kitchen_item_cache
+        SELECT * FROM kitchen_task_cache
+        WHERE orderItemId = :orderItemId
+        ORDER BY createdAt ASC, taskId ASC
+        """,
+    )
+    abstract suspend fun getByOrderItemId(orderItemId: String): List<KitchenItemEntity>
+
+    @Query(
+        """
+        SELECT * FROM kitchen_task_cache
+        WHERE orderItemId = :orderItemId AND stationCode = :stationCode
+        LIMIT 1
+        """,
+    )
+    abstract suspend fun getByOrderItemIdAndStation(
+        orderItemId: String,
+        stationCode: String,
+    ): KitchenItemEntity?
+
+    @Query(
+        """
+        SELECT * FROM kitchen_task_cache
         WHERE stationCode = :stationCode
-        ORDER BY createdAt ASC, itemId ASC
+        ORDER BY createdAt ASC, taskId ASC
         """,
     )
     abstract suspend fun getByStation(stationCode: String): List<KitchenItemEntity>
 
     @Query(
         """
-        SELECT * FROM kitchen_item_cache
+        SELECT * FROM kitchen_task_cache
         WHERE stationCode = :stationCode
-        ORDER BY createdAt ASC, itemId ASC
+        ORDER BY createdAt ASC, taskId ASC
         """,
     )
     abstract fun observeByStation(stationCode: String): Flow<List<KitchenItemEntity>>
@@ -46,15 +67,15 @@ abstract class KitchenItemDao {
 
     @Query(
         """
-        UPDATE kitchen_item_cache
+        UPDATE kitchen_task_cache
         SET serverStatus = :serverStatus,
             localDesiredStatus = :localDesiredStatus,
             updatedAtEpochMs = :updatedAtEpochMs
-        WHERE itemId = :itemId
+        WHERE taskId = :taskId
         """,
     )
     abstract suspend fun updateStatuses(
-        itemId: String,
+        taskId: String,
         serverStatus: String,
         localDesiredStatus: String?,
         updatedAtEpochMs: Long,
@@ -62,20 +83,32 @@ abstract class KitchenItemDao {
 
     @Query(
         """
-        UPDATE kitchen_item_cache
+        UPDATE kitchen_task_cache
         SET localDesiredStatus = :localDesiredStatus,
             updatedAtEpochMs = :updatedAtEpochMs
-        WHERE itemId = :itemId
+        WHERE taskId = :taskId
         """,
     )
     abstract suspend fun updateLocalDesired(
-        itemId: String,
+        taskId: String,
         localDesiredStatus: String?,
         updatedAtEpochMs: Long,
     ): Int
 
-    @Query("DELETE FROM kitchen_item_cache WHERE itemId = :itemId")
-    abstract suspend fun delete(itemId: String): Int
+    @Query("DELETE FROM kitchen_task_cache WHERE taskId = :taskId")
+    abstract suspend fun delete(taskId: String): Int
+
+    @Query(
+        """
+        DELETE FROM kitchen_task_cache
+        WHERE stationCode = :stationCode
+          AND taskId NOT IN (:keepTaskIds)
+        """,
+    )
+    abstract suspend fun deleteStationTasksNotIn(
+        stationCode: String,
+        keepTaskIds: List<String>,
+    ): Int
 
     @Transaction
     open suspend fun upsertBoardSnapshot(
@@ -84,7 +117,7 @@ abstract class KitchenItemDao {
         preserveLocalDesired: Map<String, String?>,
     ) {
         for (item in items) {
-            val desired = preserveLocalDesired[item.itemId]
+            val desired = preserveLocalDesired[item.taskId]
             upsert(
                 if (desired != null) {
                     item.copy(localDesiredStatus = desired)

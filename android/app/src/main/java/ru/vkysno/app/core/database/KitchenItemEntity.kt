@@ -5,23 +5,27 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 
 /**
- * Kitchen board item cache (HOT/COLD/GRILL).
+ * Local cache of a backend [KitchenTask] (one station's work on an order line).
+ *
+ * [taskId] = KitchenTask UUID (never confused with [orderItemId]).
+ * HOT and COLD for the same dish are two rows.
  *
  * [serverStatus] = last server-confirmed status.
  * [localDesiredStatus] = last locally enqueued target while outbox unfinished; null when synced.
- * Never treat [localDesiredStatus] as server-confirmed in UI.
  */
 @Entity(
-    tableName = "kitchen_item_cache",
+    tableName = "kitchen_task_cache",
     indices = [
         Index(value = ["stationCode"]),
         Index(value = ["serverStatus"]),
         Index(value = ["orderId"]),
+        Index(value = ["orderItemId"]),
         Index(value = ["updatedAtEpochMs"]),
     ],
 )
 data class KitchenItemEntity(
-    @PrimaryKey val itemId: String,
+    @PrimaryKey val taskId: String,
+    val orderItemId: String,
     val orderId: String,
     val orderNumber: Long,
     val productName: String,

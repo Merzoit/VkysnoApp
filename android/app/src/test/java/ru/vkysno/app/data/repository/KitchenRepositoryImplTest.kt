@@ -47,23 +47,29 @@ class KitchenRepositoryImplTest {
     )
 
     private fun itemDto(
-        id: String,
+        taskId: String,
         status: String,
         name: String = "Dish",
+        orderItemId: String = "oi-$taskId",
+        station: String = "HOT",
     ) = KitchenItemDto(
-        id = id,
+        id = taskId,
+        taskId = taskId,
+        orderItemId = orderItemId,
         orderId = "ord",
         orderNumber = 10,
         productName = name,
         quantity = 2,
         comment = "note",
         status = status,
+        kitchenStationCode = station,
         createdAt = "2026-11-30T12:00:00Z",
     )
 
     @Test
     fun `loadBoard merges statuses without duplicates`() = runTest {
         coEvery { outboxDao.getByEntityId(any()) } returns emptyList()
+        coEvery { kitchenItemDao.getByStation(any()) } returns emptyList()
         coEvery { api.kitchenOrders(null) } returns Response.success(
             KitchenOrdersResponseDto(
                 station = "HOT",
@@ -86,17 +92,21 @@ class KitchenRepositoryImplTest {
         assertEquals(1, board.items.count { it.id == "a" })
         assertEquals(KitchenItemStatus.CANCELLED, board.items.first { it.id == "a" }.status)
         assertEquals(4, board.items.size)
-        coVerify { kitchenItemDao.upsertAll(any()) }
+        coVerify(atLeast = 4) { kitchenItemDao.upsert(any()) }
     }
 
     @Test
     fun `updateStatus maps body`() = runTest {
         val slot = slot<KitchenStatusUpdateRequestDto>()
-        coEvery { api.updateKitchenItemStatus("item-1", capture(slot)) } returns Response.success(
+        coEvery { api.updateKitchenTaskStatus("item-1", capture(slot)) } returns Response.success(
             itemDto("item-1", "PREPARING"),
         )
         val result = repo.updateStatus(
-            KitchenStatusUpdateDraft("item-1", KitchenItemStatus.PREPARING, "op-1"),
+            KitchenStatusUpdateDraft(
+                taskId = "item-1",
+                targetStatus = KitchenItemStatus.PREPARING,
+                operationId = "op-1",
+            ),
         )
         assertTrue(result is Result.Success)
         assertEquals("PREPARING", slot.captured.status)

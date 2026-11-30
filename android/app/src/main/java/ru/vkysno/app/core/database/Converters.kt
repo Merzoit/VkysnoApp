@@ -22,4 +22,11 @@ class Converters {
     @TypeConverter
     fun toOutboxOperationType(value: String): OutboxOperationType =
         OutboxOperationType.valueOf(value)
+
+    @TypeConverter
+    fun fromOutboxTargetKind(value: OutboxTargetKind): String = value.name
+
+    @TypeConverter
+    fun toOutboxTargetKind(value: String): OutboxTargetKind =
+        OutboxTargetKind.valueOf(value)
 }

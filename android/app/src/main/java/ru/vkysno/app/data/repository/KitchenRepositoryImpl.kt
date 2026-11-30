@@ -8,6 +8,7 @@ import ru.vkysno.app.core.database.KitchenItemEntity
 import ru.vkysno.app.core.database.OutboxDao
 import ru.vkysno.app.core.database.OutboxOperationType
 import ru.vkysno.app.core.database.OutboxStatus
+import ru.vkysno.app.core.database.OutboxTargetKind
 import ru.vkysno.app.core.database.RegisteredDeviceDao
 import ru.vkysno.app.core.sync.KitchenStatusPayloadFactory
 import ru.vkysno.app.data.remote.NetworkErrorMapper
@@ -25,9 +26,9 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Kitchen board REST + Room cache.
- * Kitchen Board UI mutations go through [ru.vkysno.app.domain.kitchen.KitchenUpdateItemStatusUseCase]
- * (Outbox + SyncEngine). [updateStatus] remains as a low-level HTTP helper for tests only.
+ * Kitchen board REST + Room cache of KitchenTask rows.
+ * Mutations go through [ru.vkysno.app.domain.kitchen.KitchenUpdateItemStatusUseCase].
+ * [updateStatus] remains a low-level HTTP helper (tasks endpoint) for tests.
  */
 @Singleton
 class KitchenRepositoryImpl @Inject constructor(
@@ -74,7 +75,7 @@ class KitchenRepositoryImpl @Inject constructor(
 
                 val merged = LinkedHashMap<String, KitchenItem>()
                 (activeBody.items + readyBody.items + cancelledBody.items).forEach { dto ->
-                    val item = dto.toDomain() ?: return@forEach
+                    val item = dto.toDomain(fallbackStation = activeBody.station) ?: return@forEach
                     merged[item.id] = item
                 }
                 val station = activeBody.station
@@ -96,8 +97,9 @@ class KitchenRepositoryImpl @Inject constructor(
     }
 
     override suspend fun getItem(itemId: String): Result<KitchenItem> {
+        // itemId is treated as KitchenTask UUID for the explicit tasks endpoint.
         return try {
-            val response = api.kitchenItem(itemId)
+            val response = api.kitchenTask(itemId)
             if (!response.isSuccessful) {
                 val cached = kitchenItemDao.getById(itemId)?.toDomain()
                 if (cached != null && response.code() in 500..599) {
@@ -106,11 +108,11 @@ class KitchenRepositoryImpl @Inject constructor(
                 return Result.Failure(errorMapper.fromHttp(response.code(), response.errorBody()))
             }
             val dto = response.body()
-                ?: return Result.Failure(AppError.Unknown("Пустой ответ kitchen/items"))
-            val item = dto.toDomain()
-                ?: return Result.Failure(AppError.Unknown("Неизвестный статус позиции: ${dto.status}"))
+                ?: return Result.Failure(AppError.Unknown("Пустой ответ kitchen/tasks"))
             val station = deviceDao.get()?.kitchenStationCode.orEmpty()
-            upsertSinglePreservingDesired(station, item)
+            val item = dto.toDomain(fallbackStation = station)
+                ?: return Result.Failure(AppError.Unknown("Неизвестный статус задачи: ${dto.status}"))
+            upsertSinglePreservingDesired(item.stationCode.ifBlank { station }, item)
             Result.Success(item)
         } catch (e: CancellationException) {
             throw e
@@ -123,8 +125,8 @@ class KitchenRepositoryImpl @Inject constructor(
 
     override suspend fun updateStatus(draft: KitchenStatusUpdateDraft): Result<KitchenItem> {
         return try {
-            val response = api.updateKitchenItemStatus(
-                itemId = draft.itemId,
+            val response = api.updateKitchenTaskStatus(
+                taskId = draft.taskId,
                 body = KitchenStatusUpdateRequestDto(
                     status = draft.targetStatus.name,
                     operationId = draft.operationId,
@@ -135,8 +137,9 @@ class KitchenRepositoryImpl @Inject constructor(
             }
             val dto = response.body()
                 ?: return Result.Failure(AppError.Unknown("Пустой ответ status update"))
-            val item = dto.toDomain()
-                ?: return Result.Failure(AppError.Unknown("Неизвестный статус позиции: ${dto.status}"))
+            val station = deviceDao.get()?.kitchenStationCode.orEmpty()
+            val item = dto.toDomain(fallbackStation = station)
+                ?: return Result.Failure(AppError.Unknown("Неизвестный статус задачи: ${dto.status}"))
             Result.Success(item)
         } catch (e: CancellationException) {
             throw e
@@ -155,28 +158,41 @@ class KitchenRepositoryImpl @Inject constructor(
 
     private suspend fun upsertCachePreservingDesired(station: String, items: List<KitchenItem>) {
         val now = System.currentTimeMillis()
-        val desiredById = mutableMapOf<String, String?>()
+        val keepIds = mutableListOf<String>()
         for (item in items) {
-            desiredById[item.id] = resolvePreservedDesired(item.id, item.status)
-        }
-        kitchenItemDao.upsertAll(
-            items.map { item ->
+            val desired = resolvePreservedDesired(item.id, item.status)
+            kitchenItemDao.upsert(
                 KitchenItemEntity(
-                    itemId = item.id,
+                    taskId = item.id,
+                    orderItemId = item.orderItemId,
                     orderId = item.orderId,
                     orderNumber = item.orderNumber,
                     productName = item.productName,
                     quantity = item.quantity,
                     comment = item.comment,
-                    stationCode = station,
+                    stationCode = item.stationCode.ifBlank { station },
                     serverStatus = item.status.name,
-                    localDesiredStatus = desiredById[item.id],
+                    localDesiredStatus = desired,
                     createdAt = item.createdAt,
                     updatedAtEpochMs = now,
                     cachedAtEpochMs = now,
-                )
-            },
-        )
+                ),
+            )
+            keepIds += item.id
+        }
+        // Drop vanished server tasks for this station only; keep unfinished outbox rows.
+        val existing = kitchenItemDao.getByStation(station)
+        for (row in existing) {
+            if (row.taskId in keepIds) continue
+            val unfinished = outboxDao.getByEntityId(row.taskId).any {
+                it.operationType == OutboxOperationType.KITCHEN_ITEM_STATUS &&
+                    it.status != OutboxStatus.CONFIRMED &&
+                    it.status != OutboxStatus.FAILED_FINAL
+            }
+            if (!unfinished) {
+                kitchenItemDao.delete(row.taskId)
+            }
+        }
     }
 
     private suspend fun upsertSinglePreservingDesired(station: String, item: KitchenItem) {
@@ -184,13 +200,14 @@ class KitchenRepositoryImpl @Inject constructor(
         val desired = resolvePreservedDesired(item.id, item.status)
         kitchenItemDao.upsert(
             KitchenItemEntity(
-                itemId = item.id,
+                taskId = item.id,
+                orderItemId = item.orderItemId,
                 orderId = item.orderId,
                 orderNumber = item.orderNumber,
                 productName = item.productName,
                 quantity = item.quantity,
                 comment = item.comment,
-                stationCode = station,
+                stationCode = item.stationCode.ifBlank { station },
                 serverStatus = item.status.name,
                 localDesiredStatus = desired,
                 createdAt = item.createdAt,
@@ -201,48 +218,53 @@ class KitchenRepositoryImpl @Inject constructor(
     }
 
     /**
-     * REST/WS refresh must NOT wipe unfinished local kitchen outbox intent.
+     * REST/WS refresh must NOT wipe unfinished local kitchen outbox intent for this task.
      */
     private suspend fun resolvePreservedDesired(
-        itemId: String,
-        serverStatus: KitchenItemStatus,
+        taskId: String,
+        @Suppress("UNUSED_PARAMETER") serverStatus: KitchenItemStatus,
     ): String? {
-        val unfinished = outboxDao.getByEntityId(itemId)
+        val unfinished = outboxDao.getByEntityId(taskId)
             .filter {
                 it.operationType == OutboxOperationType.KITCHEN_ITEM_STATUS &&
+                    it.targetKind == OutboxTargetKind.KITCHEN_TASK &&
                     it.status != OutboxStatus.CONFIRMED &&
                     it.status != OutboxStatus.FAILED_FINAL
             }
             .maxByOrNull { it.createdAtEpochMs }
         if (unfinished == null) return null
-        val tip = payloadFactory.fromJson(unfinished.payload)?.status
-        // If server already matches tip and op still unfinished (race), keep tip until CONFIRMED.
-        return tip ?: kitchenItemDao.getById(itemId)?.localDesiredStatus
+        return payloadFactory.fromJson(unfinished.payload)?.status
+            ?: kitchenItemDao.getById(taskId)?.localDesiredStatus
     }
 
     private fun KitchenItemEntity.toDomain(): KitchenItem =
         KitchenItem(
-            id = itemId,
+            id = taskId,
+            orderItemId = orderItemId,
             orderId = orderId,
             orderNumber = orderNumber,
             productName = productName,
             quantity = quantity,
             comment = comment,
             status = KitchenItemStatus.parse(serverStatus) ?: KitchenItemStatus.NEW,
+            stationCode = stationCode,
             createdAt = createdAt,
         )
 }
 
-internal fun KitchenItemDto.toDomain(): KitchenItem? {
+internal fun KitchenItemDto.toDomain(fallbackStation: String = ""): KitchenItem? {
     val status = KitchenItemStatus.parse(status) ?: return null
+    val taskId = resolvedTaskId()
     return KitchenItem(
-        id = id,
+        id = taskId,
+        orderItemId = resolvedOrderItemId().orEmpty(),
         orderId = orderId,
         orderNumber = orderNumber,
         productName = productName,
         quantity = quantity,
         comment = comment,
         status = status,
+        stationCode = kitchenStationCode?.takeIf { it.isNotBlank() } ?: fallbackStation,
         createdAt = createdAt,
     )
 }

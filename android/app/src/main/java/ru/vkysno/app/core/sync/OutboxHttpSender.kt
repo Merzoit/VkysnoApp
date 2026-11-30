@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import retrofit2.Response
 import ru.vkysno.app.core.database.OutboxOperationEntity
 import ru.vkysno.app.core.database.OutboxOperationType
+import ru.vkysno.app.core.database.OutboxTargetKind
 import ru.vkysno.app.data.remote.NetworkErrorMapper
 import ru.vkysno.app.data.remote.VkysnoApi
 import ru.vkysno.app.data.remote.dto.ConfirmPaymentRequestDto
@@ -90,7 +91,11 @@ class OutboxHttpSender @Inject constructor(
             )
         mismatchOrNull(op.operationId, body.operationId)?.let { return HttpAttempt(it) }
         hashMismatchOrNull(op)?.let { return HttpAttempt(it) }
-        val response = api.updateKitchenItemStatus(op.entityId, body)
+        // Endpoint selection by explicit targetKind — never by UUID heuristics.
+        val response = when (op.targetKind) {
+            OutboxTargetKind.KITCHEN_TASK -> api.updateKitchenTaskStatus(op.entityId, body)
+            OutboxTargetKind.LEGACY_ITEM -> api.updateKitchenItemStatus(op.entityId, body)
+        }
         if (!response.isSuccessful) {
             return HttpAttempt(mapError(op, response, now))
         }

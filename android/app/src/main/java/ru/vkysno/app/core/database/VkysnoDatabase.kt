@@ -16,7 +16,7 @@ import androidx.room.TypeConverters
         SyncStateEntity::class,
         KitchenItemEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 @TypeConverters(Converters::class)

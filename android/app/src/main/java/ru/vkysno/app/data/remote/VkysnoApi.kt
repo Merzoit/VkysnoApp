@@ -63,4 +63,15 @@ interface VkysnoApi {
         @Path("itemId") itemId: String,
         @Body body: KitchenStatusUpdateRequestDto,
     ): Response<KitchenItemDto>
+
+    @GET("api/v1/kitchen/tasks/{taskId}/")
+    suspend fun kitchenTask(
+        @Path("taskId") taskId: String,
+    ): Response<KitchenItemDto>
+
+    @POST("api/v1/kitchen/tasks/{taskId}/status/")
+    suspend fun updateKitchenTaskStatus(
+        @Path("taskId") taskId: String,
+        @Body body: KitchenStatusUpdateRequestDto,
+    ): Response<KitchenItemDto>
 }

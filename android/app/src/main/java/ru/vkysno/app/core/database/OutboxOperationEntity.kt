@@ -25,7 +25,11 @@ data class OutboxOperationEntity(
     @PrimaryKey val operationId: String,
     val deviceId: String,
     val operationType: OutboxOperationType,
-    /** Order UUID or kitchen item UUID. */
+    /**
+     * For kitchen: KitchenTask UUID when [targetKind]=KITCHEN_TASK;
+     * legacy OrderItem UUID when [targetKind]=LEGACY_ITEM;
+     * order UUID for create/payment.
+     */
     val entityId: String,
     /** Exact serialized REST request body. */
     val payload: String,
@@ -40,4 +44,9 @@ data class OutboxOperationEntity(
     val claimedAtEpochMs: Long? = null,
     val claimedBy: String? = null,
     val leaseUntilEpochMs: Long? = null,
+    /**
+     * Default [OutboxTargetKind.LEGACY_ITEM] preserves pre-7.0.1 kitchen rows after migration.
+     * New kitchen enqueues must set [OutboxTargetKind.KITCHEN_TASK].
+     */
+    val targetKind: OutboxTargetKind = OutboxTargetKind.LEGACY_ITEM,
 )

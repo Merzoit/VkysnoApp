@@ -15,6 +15,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import java.io.IOException
 
 @RunWith(RobolectricTestRunner::class)
@@ -411,7 +414,8 @@ class OfflineSyncRoomTest {
             assertEquals("after-mig", migrated.outboxDao().getById("after-mig")!!.operationId)
             migrated.kitchenItemDao().upsert(
                 KitchenItemEntity(
-                    itemId = "item-mig",
+                    taskId = "task-mig",
+                    orderItemId = "oi-mig",
                     orderId = "ord",
                     orderNumber = 1,
                     productName = "X",
@@ -425,7 +429,106 @@ class OfflineSyncRoomTest {
                     cachedAtEpochMs = 1L,
                 ),
             )
-            assertEquals("item-mig", migrated.kitchenItemDao().getById("item-mig")!!.itemId)
+            assertEquals("task-mig", migrated.kitchenItemDao().getById("task-mig")!!.taskId)
+        } finally {
+            migrated.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
+    fun migration_3_to_4_preservesOutboxLegacyItem() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "migrate-34-${System.nanoTime()}.db"
+        context.deleteDatabase(name)
+
+        val config = SupportSQLiteOpenHelper.Configuration.builder(context)
+            .name(name)
+            .callback(
+                object : SupportSQLiteOpenHelper.Callback(1) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            """
+                            CREATE TABLE IF NOT EXISTS `registered_device` (
+                              `id` TEXT NOT NULL,
+                              `name` TEXT NOT NULL,
+                              `deviceType` TEXT NOT NULL,
+                              `role` TEXT NOT NULL,
+                              `kitchenStationCode` TEXT,
+                              `isActive` INTEGER NOT NULL,
+                              `registeredAt` TEXT,
+                              `appVersion` TEXT,
+                              PRIMARY KEY(`id`)
+                            )
+                            """.trimIndent(),
+                        )
+                    }
+
+                    override fun onUpgrade(
+                        db: SupportSQLiteDatabase,
+                        oldVersion: Int,
+                        newVersion: Int,
+                    ) = Unit
+                },
+            )
+            .build()
+        val helper = FrameworkSQLiteOpenHelperFactory().create(config)
+        val sqlite = helper.writableDatabase
+        Migrations.MIGRATION_1_2.migrate(sqlite)
+        Migrations.MIGRATION_2_3.migrate(sqlite)
+        sqlite.execSQL("PRAGMA user_version = 3")
+
+        val kitchenPayload = """{"status":"PREPARING","operation_id":"legacy-op-1"}"""
+        sqlite.execSQL(
+            """
+            INSERT INTO outbox_operation (
+              operationId, deviceId, operationType, entityId, payload, payloadHash,
+              createdAtEpochMs, retryCount, status
+            ) VALUES (
+              'legacy-op-1', 'dev-1', 'KITCHEN_ITEM_STATUS', 'oi-legacy', ?, 'hash-legacy', 1, 0, 'PENDING'
+            )
+            """.trimIndent(),
+            arrayOf(kitchenPayload),
+        )
+        sqlite.execSQL(
+            """
+            INSERT INTO kitchen_item_cache (
+              itemId, orderId, orderNumber, productName, quantity, comment, stationCode,
+              serverStatus, localDesiredStatus, createdAt, updatedAtEpochMs, cachedAtEpochMs
+            ) VALUES (
+              'item-legacy', 'ord-1', 1, 'Soup', 1, '', 'HOT', 'NEW', NULL, 't', 1, 1
+            )
+            """.trimIndent(),
+        )
+        helper.close()
+
+        val migrated = Room.databaseBuilder(context, VkysnoDatabase::class.java, name)
+            .addMigrations(Migrations.MIGRATION_3_4)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val op = migrated.outboxDao().getById("legacy-op-1")!!
+            assertEquals(OutboxTargetKind.LEGACY_ITEM, op.targetKind)
+            assertEquals("oi-legacy", op.entityId)
+            assertNull(migrated.kitchenItemDao().getById("item-legacy"))
+            migrated.kitchenItemDao().upsert(
+                KitchenItemEntity(
+                    taskId = "task-new",
+                    orderItemId = "oi-legacy",
+                    orderId = "ord-1",
+                    orderNumber = 1,
+                    productName = "Soup",
+                    quantity = 1,
+                    comment = "",
+                    stationCode = "HOT",
+                    serverStatus = "NEW",
+                    localDesiredStatus = null,
+                    createdAt = "t",
+                    updatedAtEpochMs = 1L,
+                    cachedAtEpochMs = 1L,
+                ),
+            )
+            assertEquals("task-new", migrated.kitchenItemDao().getById("task-new")!!.taskId)
         } finally {
             migrated.close()
             context.deleteDatabase(name)

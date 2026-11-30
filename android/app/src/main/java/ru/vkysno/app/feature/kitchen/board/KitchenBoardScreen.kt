@@ -267,11 +267,23 @@ private fun KitchenItemCard(
             )
             Text(item.productName, color = Color.White, fontSize = 24.sp)
             Text("× ${item.quantity}", color = Color(0xFFE0E0E0), fontSize = 22.sp)
+            if (item.stationCode.isNotBlank()) {
+                Text(
+                    "Станция: ${item.stationCode}",
+                    color = Color(0xFF80CBC4),
+                    fontSize = 16.sp,
+                )
+            }
             if (item.comment.isNotBlank()) {
                 Text("Комментарий: ${item.comment}", color = Color(0xFFFFF59D), fontSize = 18.sp)
             }
             Text("Ожидание: ${ui.waitingLabel}", color = Color(0xFFB3E5FC), fontSize = 18.sp)
-            Text("Статус: ${item.status}", color = Color(0xFFBDBDBD), fontSize = 16.sp)
+            Text(
+                "Сервер: ${ui.serverStatus}" +
+                    (ui.localDesiredStatus?.let { " · локально: $it" } ?: ""),
+                color = Color(0xFFBDBDBD),
+                fontSize = 16.sp,
+            )
             ui.statusHint?.let { hint ->
                 Text(
                     hint,

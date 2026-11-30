@@ -119,8 +119,8 @@ local_order                   -- draft / pending / synced mirror
 local_order_item              -- snapshots: name, unit_price_kopecks, station, menu_version, qty
 outbox_operation              -- durable queue (см. §5)
 sync_state                    -- singleton/device row: last_push_at, last_pull_at, flags
-kitchen_item_cache            -- station board mirror (by item UUID)
-kitchen_pending_durable       -- optional mirror of KitchenPendingOps for crash safety
+kitchen_task_cache            -- station board mirror by KitchenTask UUID (Room v4+; was kitchen_item_cache)
+kitchen_pending_durable       -- optional mirror of KitchenPendingOps for crash safety (superseded by Outbox)
 ```
 
 #### 4.2.1. `local_order` (ключевые поля)
@@ -702,18 +702,19 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 **Тип операции:** существующий `OutboxOperationType.KITCHEN_ITEM_STATUS`  
 (в ТЗ мог называться `KITCHEN_STATUS_UPDATE` — в коде **не** вводился второй enum; Room хранит `KITCHEN_ITEM_STATUS`).
 
-**Код:** `KitchenUpdateItemStatusUseCase` / `Impl`, `KitchenStatusPayloadFactory`, `kitchen_item_cache` (Room v3), `KitchenOutboxState`.  
-**UI:** `KitchenBoardViewModel.changeStatus()` → UseCase → Room + Outbox → `SyncEngine.flush()` (не прямой `KitchenRepository.updateStatus`).
+**Код (этап 6.6):** `KitchenUpdateItemStatusUseCase` / `Impl`, `KitchenStatusPayloadFactory`, `kitchen_item_cache` (Room v3), `KitchenOutboxState`.  
+**Актуально с 7.0.1:** кеш = `kitchen_task_cache` (PK=`taskId`), Outbox `targetKind`, см. §20.  
+**UI:** `KitchenBoardViewModel.changeStatus(taskId)` → UseCase → Room + Outbox → `SyncEngine.flush()`.
 
 ### Поток
-1. Позиция должна быть в `kitchen_item_cache` (заполняется REST `loadBoard` / `getItem`).
-2. Допустимость перехода: от `localDesiredStatus ?: serverStatus`.
+1. Задача должна быть в kitchen cache (REST `loadBoard` / `getItem` по `taskId`).
+2. Допустимость перехода: от `localDesiredStatus ?: serverStatus` **этой** задачи.
 3. Payload = точный JSON `KitchenStatusUpdateRequestDto` (`status`, `operation_id`); hash SHA-256 один раз.
 4. Одна транзакция: Outbox `PENDING` + `localDesiredStatus = target`.
-5. Цепочка offline: `NEW→PREPARING` затем `PREPARING→READY` → две операции, вторая с `dependsOnOperationId`.
+5. Цепочка offline: `NEW→PREPARING` затем `PREPARING→READY` → две операции одной задачи, вторая с `dependsOnOperationId`.
 6. SyncEngine не шлёт зависимую, пока parent ≠ `CONFIRMED`.
 7. Parent `CONFLICT` / `FAILED_FINAL` → dependents → `CONFLICT` (без HTTP).
-8. 2xx без совпадения `payload.status` и body.status → `CONFLICT` (`KITCHEN_STATUS_MISMATCH`).
+8. 2xx без совпадения `payload.status` и body.status (и task identity в 7.0.1) → `CONFLICT`.
 9. Колонки доски фильтруют по **serverStatus**; desired / sync badge отдельно.
 
 ### Recovery
@@ -804,11 +805,78 @@ PAIRING_REJECTED stage=code_check reason=code_expired pairing_id=… device_id=�
 - Параллельная отправка Outbox.
 - Удаление ручного flush из UseCase.
 
-### Stage 7.0 backend note (Android Outbox — later)
+### Stage 7.0 backend note
 
-Backend now models per-station work as `KitchenTask`. Kitchen HTTP list/status are task-centric; `POST /kitchen/items/<id>/status/` still resolves `OrderItem` id **scoped to the device station** (safe for multi-station).
+Backend models per-station work as `KitchenTask`. Kitchen HTTP list/status are task-centric; `POST /kitchen/items/<id>/status/` still resolves `OrderItem` id **scoped to the device station** (legacy Android rows).
 
-**Android (not in this stage):** Outbox `KITCHEN_ITEM_STATUS` should eventually store `task_id` (or station-scoped identity), enqueue one op per task, and keep `dependsOn` chains per station. Until then, single-station dishes remain compatible via item id + device station. Do not change Room / SyncEngine / WorkManager in 7.0.
+---
+
+## 20. Android Multi-Station Kitchen + Offline Outbox (этап 7.0.1)
+
+**Room:** v3 → v4 (`Migrations.MIGRATION_3_4`). No destructive fallback.
+
+### Идентичность
+
+| Поле | Значение |
+|------|----------|
+| `taskId` | UUID `KitchenTask` — **единственный** id кухонной операции / кеша / Outbox для новых ops |
+| `orderItemId` | UUID коммерческой `OrderItem` — может быть общим у HOT и COLD |
+| Нельзя | считать `taskId` ↔ `orderItemId` взаимозаменяемыми |
+
+### Room `kitchen_task_cache`
+
+- PK = `taskId`. HOT и COLD одного блюда — две строки.
+- Поля: `orderItemId`, `orderId`, `orderNumber`, `productName`, `quantity`, `comment`, `stationCode`, `serverStatus`, `localDesiredStatus`, `createdAt`, `updatedAtEpochMs`, `cachedAtEpochMs`.
+- Snapshot одной станции не трогает задачи другой; unfinished Outbox rows не удаляются при исчезновении с REST.
+
+### Миграция v3→v4
+
+1. `DROP kitchen_item_cache` → `CREATE kitchen_task_cache` (кеш **не** переносится: старый `itemId` ≠ новый `taskId`).
+2. `ALTER outbox_operation ADD targetKind TEXT NOT NULL DEFAULT 'LEGACY_ITEM'`.
+3. Существующие unfinished kitchen ops сохраняют `operation_id` / payload / `payloadHash` / `entityId` (OrderItem UUID) и становятся `LEGACY_ITEM`.
+
+### Outbox `targetKind`
+
+| Значение | `entityId` | HTTP |
+|----------|------------|------|
+| `KITCHEN_TASK` (новые enqueue) | `taskId` | `POST /api/v1/kitchen/tasks/{taskId}/status/` |
+| `LEGACY_ITEM` (миграция / старые ops) | OrderItem UUID | `POST /api/v1/kitchen/items/{id}/status/` |
+
+Выбор endpoint — **только** по `targetKind`, без эвристик по UUID.
+
+### Независимые цепочки
+
+- HOT: `HOT_TASK: NEW→PREPARING→READY` и COLD: `COLD_TASK: …` — два `entityId`, два `dependsOn`-графа.
+- Нельзя связывать HOT↔COLD через `dependsOn` или общий `entityId`.
+- `localDesiredStatus` обновляется только у своей задачи.
+
+### SyncEngine
+
+- Process-wide Mutex + sequential send без изменений.
+- Confirm только если body.status совпадает с frozen payload **и**:
+  - `KITCHEN_TASK`: `response.id` / `response.task_id` == `entityId`;
+  - `LEGACY_ITEM`: `response.order_item_id` (если есть) == `entityId`; локальный кеш мапится через `task_id` / `orderItemId+station` / единственную строку — иначе без фиктивного confirm (mirror missing → `UNKNOWN_RESULT`).
+- Lease recovery / WorkManager follow-up без изменений.
+
+### UseCase / UI
+
+- `KitchenUpdateItemStatusUseCase.execute(taskId, …)`.
+- Повторный enqueue проверяет identity: `operationId`, `entityId`, `operationType`, `payload`, `payloadHash`, `targetKind=KITCHEN_TASK`.
+- UI: одна карточка на задачу; станции/server/local desired видны раздельно; UNKNOWN/AWAITING/CONFLICT не маскируются под confirm.
+
+### Legacy сценарий после обновления приложения
+
+1. v3 устройство: unfinished `KITCHEN_ITEM_STATUS`, `entityId=OrderItem`, payload/hash frozen.
+2. Установка 7.0.1 → миграция v4: `targetKind=LEGACY_ITEM`, кеш очищен, Outbox row цел.
+3. REST snapshot заполняет `kitchen_task_cache` по `taskId`.
+4. SyncEngine шлёт legacy op на `/items/{orderItemId}/status/`; при однозначном map обновляет соответствующую задачу; иначе не подтверждает фиктивно.
+5. Новые действия пользователя создают `KITCHEN_TASK` ops на `/tasks/{taskId}/status/`.
+
+### Вне этапа 7.0.1
+- Stage 7.1+.
+- Удаление legacy endpoint / `LEGACY_ITEM`.
+- Параллельный SyncEngine.
+- Backend / Django API / оплата / CRUD меню / полный редизайн UI.
 
 ---
 

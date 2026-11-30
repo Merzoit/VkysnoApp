@@ -26,3 +26,14 @@ enum class OutboxOperationType {
     ORDER_CONFIRM_PAYMENT,
     KITCHEN_ITEM_STATUS,
 }
+
+/**
+ * Distinguishes kitchen outbox entityId meaning without UUID heuristics.
+ *
+ * [LEGACY_ITEM] — entityId is OrderItem UUID; HTTP `/kitchen/items/{id}/status/`.
+ * [KITCHEN_TASK] — entityId is KitchenTask UUID; HTTP `/kitchen/tasks/{id}/status/`.
+ */
+enum class OutboxTargetKind {
+    LEGACY_ITEM,
+    KITCHEN_TASK,
+}

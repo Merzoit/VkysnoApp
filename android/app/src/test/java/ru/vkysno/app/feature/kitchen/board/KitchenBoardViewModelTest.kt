@@ -56,12 +56,14 @@ class KitchenBoardViewModelTest {
         status: KitchenItemStatus = KitchenItemStatus.NEW,
     ) = KitchenItem(
         id = id,
+        orderItemId = "oi-1",
         orderId = "ord",
         orderNumber = 7,
         productName = "Борщ",
         quantity = 1,
         comment = "",
         status = status,
+        stationCode = "HOT",
         createdAt = "2026-11-30T12:00:00Z",
     )
 
@@ -96,7 +98,8 @@ class KitchenBoardViewModelTest {
             KitchenBoard("HOT", listOf(item())),
         )
         coEvery { kitchenItemDao.getById(any()) } returns KitchenItemEntity(
-            itemId = "item-1",
+            taskId = "item-1",
+            orderItemId = "oi-1",
             orderId = "ord",
             orderNumber = 7,
             productName = "Борщ",
@@ -155,7 +158,8 @@ class KitchenBoardViewModelTest {
         )
         coEvery { outboxState.syncLabel(any()) } returns KitchenSyncUiKind.AwaitingSend
         coEvery { kitchenItemDao.getById(any()) } returns KitchenItemEntity(
-            itemId = "item-1",
+            taskId = "item-1",
+            orderItemId = "oi-1",
             orderId = "ord",
             orderNumber = 7,
             productName = "Борщ",

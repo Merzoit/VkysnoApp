@@ -13,12 +13,14 @@ class KitchenPendingOpsTest {
 
     private fun item(id: String, status: KitchenItemStatus) = KitchenItem(
         id = id,
+        orderItemId = "oi-$id",
         orderId = "o",
         orderNumber = 1,
         productName = "Soup",
         quantity = 1,
         comment = "",
         status = status,
+        stationCode = "HOT",
         createdAt = "2026-11-30T12:00:00Z",
     )
 

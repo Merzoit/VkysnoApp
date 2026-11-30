@@ -8,6 +8,7 @@ import ru.vkysno.app.core.database.OutboxDao
 import ru.vkysno.app.core.database.OutboxOperationEntity
 import ru.vkysno.app.core.database.OutboxOperationType
 import ru.vkysno.app.core.database.OutboxStatus
+import ru.vkysno.app.core.database.OutboxTargetKind
 import ru.vkysno.app.core.database.RegisteredDeviceDao
 import ru.vkysno.app.core.database.VkysnoDatabase
 import ru.vkysno.app.core.sync.KitchenStatusPayloadFactory
@@ -36,14 +37,14 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
 ) : KitchenUpdateItemStatusUseCase {
 
     override suspend fun execute(
-        itemId: String,
+        taskId: String,
         targetStatus: KitchenItemStatus,
     ): KitchenUpdateResult {
-        val enqueue = enqueueIfNeeded(itemId, targetStatus)
+        val enqueue = enqueueIfNeeded(taskId, targetStatus)
         if (enqueue.error != null) {
             return when (val err = enqueue.error) {
                 is AppError.Conflict -> KitchenUpdateResult.Conflict(
-                    item = enqueue.item ?: syntheticItem(itemId),
+                    item = enqueue.item ?: syntheticItem(taskId),
                     operationId = enqueue.operationId.orEmpty(),
                     message = err.message,
                 )
@@ -52,7 +53,7 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
         }
         if (enqueue.alreadyAtTarget) {
             return KitchenUpdateResult.Confirmed(
-                enqueue.item ?: syntheticItem(itemId),
+                enqueue.item ?: syntheticItem(taskId),
             )
         }
         val operationId = enqueue.operationId
@@ -68,22 +69,23 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
             // Reflected in Room.
         }
 
-        return readOutcome(itemId, operationId, targetStatus)
+        return readOutcome(taskId, operationId, targetStatus)
     }
 
     /**
-     * Atomically inserts Outbox + updates localDesiredStatus.
-     * Supports offline chains: NEW→PREPARING then PREPARING→READY with dependsOn.
+     * Atomically inserts Outbox + updates localDesiredStatus for one KitchenTask.
+     * Supports offline chains: NEW→PREPARING then PREPARING→READY with dependsOn
+     * scoped to this [taskId] only (never across stations).
      */
     suspend fun enqueueIfNeeded(
-        itemId: String,
+        taskId: String,
         targetStatus: KitchenItemStatus,
     ): EnqueueOutcome {
         return try {
             database.withTransaction {
-                val cached = kitchenItemDao.getById(itemId)
+                val cached = kitchenItemDao.getById(taskId)
                     ?: throw EnqueueException(
-                        AppError.Validation("Позиция отсутствует в локальном кеше кухни"),
+                        AppError.Validation("Задача отсутствует в локальном кеше кухни"),
                     )
                 val device = deviceDao.get()
                     ?: throw EnqueueException(AppError.Unauthorized)
@@ -92,12 +94,15 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
                     cached.stationCode != device.kitchenStationCode
                 ) {
                     throw EnqueueException(
-                        AppError.Validation("Позиция принадлежит другой станции"),
+                        AppError.Validation("Задача принадлежит другой станции"),
                     )
                 }
 
-                val kitchenOps = outboxDao.getByEntityId(itemId)
-                    .filter { it.operationType == OutboxOperationType.KITCHEN_ITEM_STATUS }
+                val kitchenOps = outboxDao.getByEntityId(taskId)
+                    .filter {
+                        it.operationType == OutboxOperationType.KITCHEN_ITEM_STATUS &&
+                            it.targetKind == OutboxTargetKind.KITCHEN_TASK
+                    }
                     .sortedBy { it.createdAtEpochMs }
 
                 val unfinished = kitchenOps.filter { it.status.isUnfinished() }
@@ -116,17 +121,24 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
                     )
                 }
 
-                // Reuse identical unfinished op (same target + same payload).
+                // Reuse identical unfinished op (same target + same identity).
                 val sameTarget = unfinished.lastOrNull { op ->
                     payloadFactory.fromJson(op.payload)?.status == targetStatus.name
                 }
                 if (sameTarget != null) {
-                    val hashOk = OutboxPayloadHasher.sha256Hex(sameTarget.payload) == sameTarget.payloadHash
-                    if (!hashOk) {
+                    val expectedPayload = payloadFactory.toJson(sameTarget.operationId, targetStatus)
+                    val identityOk =
+                        sameTarget.entityId == taskId &&
+                            sameTarget.operationType == OutboxOperationType.KITCHEN_ITEM_STATUS &&
+                            sameTarget.targetKind == OutboxTargetKind.KITCHEN_TASK &&
+                            sameTarget.payload == expectedPayload &&
+                            OutboxPayloadHasher.sha256Hex(sameTarget.payload) == sameTarget.payloadHash
+                    if (!identityOk) {
                         throw EnqueueException(
                             AppError.Conflict(
-                                code = "PAYLOAD_HASH_MISMATCH",
-                                message = "Повреждён payloadHash kitchen-операции",
+                                code = "KITCHEN_OP_IDENTITY_MISMATCH",
+                                message = "Несовпадение идентичности kitchen-операции " +
+                                    "(operationId/entityId/payload/hash/taskId)",
                             ),
                             operationId = sameTarget.operationId,
                             item = cached.toDomain(),
@@ -138,7 +150,6 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
                     )
                 }
 
-                // Tip of chain = last unfinished, else last confirmed for depends_on tip.
                 val tipUnfinished = unfinished.lastOrNull()
                 val effectiveFrom = when {
                     tipUnfinished != null -> {
@@ -151,7 +162,7 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
                         KitchenItemStatus.parse(cached.localDesiredStatus)
                     else -> KitchenItemStatus.parse(cached.serverStatus)
                 } ?: throw EnqueueException(
-                    AppError.Unknown("Неизвестный локальный статус позиции"),
+                    AppError.Unknown("Неизвестный локальный статус задачи"),
                     item = cached.toDomain(),
                 )
 
@@ -166,7 +177,6 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
                     )
                 }
                 if (effectiveFrom == targetStatus && tipUnfinished == null) {
-                    // Already at target with no pending op — no-op success path via flush/read.
                     return@withTransaction EnqueueOutcome(
                         operationId = null,
                         item = cached.toDomain(),
@@ -185,20 +195,21 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
                         operationId = operationId,
                         deviceId = device.id,
                         operationType = OutboxOperationType.KITCHEN_ITEM_STATUS,
-                        entityId = itemId,
+                        entityId = taskId,
                         payload = payload,
                         payloadHash = payloadHash,
                         createdAtEpochMs = now,
                         status = OutboxStatus.PENDING,
                         dependsOnOperationId = dependsOn,
+                        targetKind = OutboxTargetKind.KITCHEN_TASK,
                     ),
                 )
                 kitchenItemDao.updateLocalDesired(
-                    itemId = itemId,
+                    taskId = taskId,
                     localDesiredStatus = targetStatus.name,
                     updatedAtEpochMs = now,
                 )
-                val updated = kitchenItemDao.getById(itemId)!!.toDomain()
+                val updated = kitchenItemDao.getById(taskId)!!.toDomain()
                 EnqueueOutcome(operationId = operationId, item = updated)
             }
         } catch (e: CancellationException) {
@@ -211,12 +222,12 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
     }
 
     private suspend fun readOutcome(
-        itemId: String,
+        taskId: String,
         operationId: String,
         targetStatus: KitchenItemStatus,
     ): KitchenUpdateResult {
-        val cached = kitchenItemDao.getById(itemId)
-            ?: return KitchenUpdateResult.Failed(AppError.Unknown("Позиция исчезла из кеша"))
+        val cached = kitchenItemDao.getById(taskId)
+            ?: return KitchenUpdateResult.Failed(AppError.Unknown("Задача исчезла из кеша"))
         val item = cached.toDomain()
         if (cached.serverStatus == targetStatus.name &&
             (cached.localDesiredStatus == null || cached.localDesiredStatus == targetStatus.name)
@@ -268,24 +279,28 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
 
     private fun KitchenItemEntity.toDomain(): KitchenItem =
         KitchenItem(
-            id = itemId,
+            id = taskId,
+            orderItemId = orderItemId,
             orderId = orderId,
             orderNumber = orderNumber,
             productName = productName,
             quantity = quantity,
             comment = comment,
             status = KitchenItemStatus.parse(serverStatus) ?: KitchenItemStatus.NEW,
+            stationCode = stationCode,
             createdAt = createdAt,
         )
 
-    private fun syntheticItem(itemId: String) = KitchenItem(
-        id = itemId,
+    private fun syntheticItem(taskId: String) = KitchenItem(
+        id = taskId,
+        orderItemId = "",
         orderId = "",
         orderNumber = 0,
         productName = "",
         quantity = 0,
         comment = "",
         status = KitchenItemStatus.NEW,
+        stationCode = "",
         createdAt = "",
     )
 

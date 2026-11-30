@@ -229,5 +229,59 @@ object Migrations {
         }
     }
 
-    val ALL = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
+    /**
+     * Stage 7.0.1: kitchen_task_cache (taskId PK) + outbox.targetKind.
+     *
+     * Cache is wiped and refilled from REST (itemId≠taskId — cannot remap safely).
+     * Existing outbox kitchen rows keep entityId + become LEGACY_ITEM (items/ endpoint).
+     */
+    val MIGRATION_3_4 = object : Migration(3, 4) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("DROP TABLE IF EXISTS `kitchen_item_cache`")
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS `kitchen_task_cache` (
+                  `taskId` TEXT NOT NULL,
+                  `orderItemId` TEXT NOT NULL,
+                  `orderId` TEXT NOT NULL,
+                  `orderNumber` INTEGER NOT NULL,
+                  `productName` TEXT NOT NULL,
+                  `quantity` INTEGER NOT NULL,
+                  `comment` TEXT NOT NULL,
+                  `stationCode` TEXT NOT NULL,
+                  `serverStatus` TEXT NOT NULL,
+                  `localDesiredStatus` TEXT,
+                  `createdAt` TEXT NOT NULL,
+                  `updatedAtEpochMs` INTEGER NOT NULL,
+                  `cachedAtEpochMs` INTEGER NOT NULL,
+                  PRIMARY KEY(`taskId`)
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_kitchen_task_cache_stationCode` ON `kitchen_task_cache` (`stationCode`)",
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_kitchen_task_cache_serverStatus` ON `kitchen_task_cache` (`serverStatus`)",
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_kitchen_task_cache_orderId` ON `kitchen_task_cache` (`orderId`)",
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_kitchen_task_cache_orderItemId` ON `kitchen_task_cache` (`orderItemId`)",
+            )
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_kitchen_task_cache_updatedAtEpochMs` ON `kitchen_task_cache` (`updatedAtEpochMs`)",
+            )
+
+            db.execSQL(
+                """
+                ALTER TABLE `outbox_operation`
+                ADD COLUMN `targetKind` TEXT NOT NULL DEFAULT 'LEGACY_ITEM'
+                """.trimIndent(),
+            )
+        }
+    }
+
+    val ALL = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
 }

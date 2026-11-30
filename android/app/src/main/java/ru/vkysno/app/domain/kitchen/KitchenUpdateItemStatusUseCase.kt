@@ -31,11 +31,12 @@ sealed class KitchenUpdateResult {
 
 interface KitchenUpdateItemStatusUseCase {
     /**
-     * Enqueues durable [OutboxOperationType.KITCHEN_ITEM_STATUS] and flushes SyncEngine.
-     * Chains multiple offline transitions via dependsOnOperationId.
+     * Enqueues durable [OutboxOperationType.KITCHEN_ITEM_STATUS] for a KitchenTask
+     * ([taskId]) and flushes SyncEngine. Chains offline transitions via dependsOn
+     * only within the same task (HOT ≠ COLD).
      */
     suspend fun execute(
-        itemId: String,
+        taskId: String,
         targetStatus: KitchenItemStatus,
     ): KitchenUpdateResult
 }

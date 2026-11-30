@@ -171,18 +171,18 @@ class KitchenBoardViewModel @Inject constructor(
         }
     }
 
-    fun changeStatus(itemId: String, target: KitchenItemStatus) {
-        if (!inFlightGuard.add(itemId)) return
-        inFlightIds.update { it + itemId }
+    fun changeStatus(taskId: String, target: KitchenItemStatus) {
+        if (!inFlightGuard.add(taskId)) return
+        inFlightIds.update { it + taskId }
         viewModelScope.launch {
             try {
-                val cached = kitchenItemDao.getById(itemId)
-                val current = items.value.firstOrNull { it.id == itemId }
+                val cached = kitchenItemDao.getById(taskId)
+                val current = items.value.firstOrNull { it.id == taskId }
                 if (cached == null && current == null) {
                     local.update {
-                        it.copy(actionMessage = "Позиция ещё не в локальном кеше — обновите доску")
+                        it.copy(actionMessage = "Задача ещё не в локальном кеше — обновите доску")
                     }
-                    refreshItem(itemId)
+                    refreshItem(taskId)
                     return@launch
                 }
                 val serverStatus = KitchenItemStatus.parse(cached?.serverStatus ?: current!!.status.name)
@@ -198,10 +198,10 @@ class KitchenBoardViewModel @Inject constructor(
                     return@launch
                 }
 
-                when (val outcome = updateStatusUseCase.execute(itemId, target)) {
+                when (val outcome = updateStatusUseCase.execute(taskId, target)) {
                     is KitchenUpdateResult.Confirmed -> {
                         upsertItem(outcome.item)
-                        reloadPendingOverlays(listOf(itemId))
+                        reloadPendingOverlays(listOf(taskId))
                         local.update {
                             it.copy(
                                 actionMessage = null,
@@ -212,7 +212,7 @@ class KitchenBoardViewModel @Inject constructor(
                     }
                     is KitchenUpdateResult.AwaitingSync -> {
                         upsertItem(outcome.item)
-                        reloadPendingOverlays(listOf(itemId))
+                        reloadPendingOverlays(listOf(taskId))
                         local.update {
                             it.copy(
                                 actionMessage = "Действие сохранено локально, ожидает синхронизации " +
@@ -223,7 +223,7 @@ class KitchenBoardViewModel @Inject constructor(
                     }
                     is KitchenUpdateResult.UnknownResult -> {
                         upsertItem(outcome.item)
-                        reloadPendingOverlays(listOf(itemId))
+                        reloadPendingOverlays(listOf(taskId))
                         local.update {
                             it.copy(
                                 actionMessage = "Результат смены статуса неизвестен. " +
@@ -234,21 +234,21 @@ class KitchenBoardViewModel @Inject constructor(
                     }
                     is KitchenUpdateResult.Conflict -> {
                         upsertItem(outcome.item)
-                        reloadPendingOverlays(listOf(itemId))
+                        reloadPendingOverlays(listOf(taskId))
                         local.update {
                             it.copy(actionMessage = outcome.message)
                         }
                     }
                     is KitchenUpdateResult.Failed -> {
-                        reloadPendingOverlays(listOf(itemId))
+                        reloadPendingOverlays(listOf(taskId))
                         local.update {
                             it.copy(actionMessage = "Статус не изменён: ${outcome.error.toUserMessage()}")
                         }
                     }
                 }
             } finally {
-                inFlightGuard.remove(itemId)
-                inFlightIds.update { it - itemId }
+                inFlightGuard.remove(taskId)
+                inFlightIds.update { it - taskId }
             }
         }
     }
