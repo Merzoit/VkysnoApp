@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import ru.vkysno.app.core.work.HeartbeatCoordinator
 import ru.vkysno.app.domain.model.RegisteredDevice
 import ru.vkysno.app.domain.repository.DeviceRepository
 import ru.vkysno.app.domain.repository.Result
@@ -24,6 +25,7 @@ data class PairingUiState(
 @HiltViewModel
 class PairingViewModel @Inject constructor(
     private val deviceRepository: DeviceRepository,
+    private val heartbeatCoordinator: HeartbeatCoordinator,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(PairingUiState())
@@ -60,6 +62,7 @@ class PairingViewModel @Inject constructor(
                 )
             ) {
                 is Result.Success -> {
+                    heartbeatCoordinator.ensureScheduled()
                     _state.update {
                         it.copy(
                             isSubmitting = false,

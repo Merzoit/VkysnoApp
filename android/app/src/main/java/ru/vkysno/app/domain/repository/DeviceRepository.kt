@@ -14,12 +14,17 @@ interface DeviceRepository {
     val registeredDevice: Flow<RegisteredDevice?>
     val serverBaseUrl: Flow<String?>
     val lastHealthCheckAt: Flow<String?>
+    /** True only when encrypted token and Room device snapshot are both present. */
     val isPaired: Flow<Boolean>
+    val isAuthRevoked: Flow<Boolean>
 
-    suspend fun saveServerBaseUrl(url: String)
+    suspend fun saveServerBaseUrl(url: String): Result<Unit>
     suspend fun checkHealth(): Result<HealthStatus>
     suspend fun pairDevice(code: String, deviceName: String): Result<RegisteredDevice>
     suspend fun sendHeartbeat(): Result<Unit>
     suspend fun clearRegistration()
     suspend fun getOrCreateDeviceUuid(): String
+    /** Removes inconsistent local state (token without snapshot or vice versa). */
+    suspend fun reconcileLocalRegistration()
+    suspend fun markAuthRevoked()
 }

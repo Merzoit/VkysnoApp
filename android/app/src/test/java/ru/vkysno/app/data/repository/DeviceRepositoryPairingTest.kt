@@ -1,17 +1,22 @@
 package ru.vkysno.app.data.repository
 
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
 import ru.vkysno.app.core.database.RegisteredDeviceDao
+import ru.vkysno.app.core.database.RegisteredDeviceEntity
 import ru.vkysno.app.core.datastore.AppPreferences
 import ru.vkysno.app.core.security.SecureDeviceTokenStore
 import ru.vkysno.app.data.remote.NetworkErrorMapper
@@ -20,8 +25,6 @@ import ru.vkysno.app.data.remote.dto.DeviceDto
 import ru.vkysno.app.data.remote.dto.PairDeviceResponseDto
 import ru.vkysno.app.domain.model.AppError
 import ru.vkysno.app.domain.repository.Result
-import com.squareup.moshi.Moshi
-import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 
 class DeviceRepositoryPairingTest {
 
@@ -41,69 +44,71 @@ class DeviceRepositoryPairingTest {
         errorMapper = errorMapper,
     )
 
-    @Test
-    fun `successful pairing saves token then device`() = runTest {
+    private fun stubCommonFlows(pairedDevice: RegisteredDeviceEntity? = null, hasToken: Boolean = false) {
         coEvery { preferences.getOrCreateDeviceUuid() } returns "11111111-1111-1111-1111-111111111111"
         every { preferences.serverBaseUrl } returns flowOf("http://192.168.1.10:8000")
         every { preferences.lastHealthCheckAt } returns flowOf(null)
-        every { tokenStore.hasToken } returns flowOf(false)
-        every { dao.observe() } returns flowOf(null)
+        every { preferences.deviceAuthRevoked } returns flowOf(false)
+        every { tokenStore.hasToken } returns flowOf(hasToken)
+        every { dao.observe() } returns flowOf(pairedDevice)
+        coEvery { dao.get() } returns pairedDevice
+    }
 
-        coEvery { api.pairDevice(any()) } returns Response.success(
-            PairDeviceResponseDto(
-                device = DeviceDto(
-                    id = "11111111-1111-1111-1111-111111111111",
-                    name = "Kitchen Hot 1",
-                    deviceType = "KITCHEN",
-                    role = "KITCHEN",
-                    kitchenStationCode = "HOT",
-                    isActive = true,
-                ),
-                deviceToken = "secret-once",
-            ),
-        )
+    private fun successPairResponse() = PairDeviceResponseDto(
+        device = DeviceDto(
+            id = "11111111-1111-1111-1111-111111111111",
+            name = "Kitchen Hot 1",
+            deviceType = "KITCHEN",
+            role = "KITCHEN",
+            kitchenStationCode = "HOT",
+            isActive = true,
+        ),
+        deviceToken = "secret-once",
+    )
+
+    @Test
+    fun `successful pairing saves token and device`() = runTest {
+        stubCommonFlows()
+        coEvery { api.pairDevice(any()) } returns Response.success(successPairResponse())
 
         val result = repository().pairDevice("AB12-CD34", "Kitchen Hot 1")
         assertTrue(result is Result.Success)
         coVerify(exactly = 1) { tokenStore.saveToken("secret-once") }
         coVerify(exactly = 1) { dao.upsert(any()) }
+        coVerify(exactly = 1) { preferences.setDeviceAuthRevoked(false) }
     }
 
     @Test
-    fun `token save failure returns TokenPersistFailed and skips success`() = runTest {
-        coEvery { preferences.getOrCreateDeviceUuid() } returns "11111111-1111-1111-1111-111111111111"
-        every { preferences.serverBaseUrl } returns flowOf("http://192.168.1.10:8000")
-        every { preferences.lastHealthCheckAt } returns flowOf(null)
-        every { tokenStore.hasToken } returns flowOf(false)
-        every { dao.observe() } returns flowOf(null)
-
-        coEvery { api.pairDevice(any()) } returns Response.success(
-            PairDeviceResponseDto(
-                device = DeviceDto(
-                    id = "11111111-1111-1111-1111-111111111111",
-                    name = "Kitchen Hot 1",
-                    deviceType = "KITCHEN",
-                    role = "KITCHEN",
-                ),
-                deviceToken = "secret-once",
-            ),
-        )
+    fun `keystore save failure returns TokenPersistFailed and cleans up`() = runTest {
+        stubCommonFlows()
+        coEvery { api.pairDevice(any()) } returns Response.success(successPairResponse())
         coEvery { tokenStore.saveToken(any()) } throws RuntimeException("keystore failed")
 
         val result = repository().pairDevice("AB12-CD34", "Kitchen Hot 1")
         assertTrue(result is Result.Failure)
         assertTrue((result as Result.Failure).error is AppError.TokenPersistFailed)
+        coVerify(exactly = 1) { tokenStore.clear() }
+        coVerify(exactly = 1) { dao.clear() }
         coVerify(exactly = 0) { dao.upsert(any()) }
     }
 
     @Test
-    fun `invalid pairing code maps to PairingCodeInvalid`() = runTest {
-        coEvery { preferences.getOrCreateDeviceUuid() } returns "11111111-1111-1111-1111-111111111111"
-        every { preferences.serverBaseUrl } returns flowOf("http://192.168.1.10:8000")
-        every { preferences.lastHealthCheckAt } returns flowOf(null)
-        every { tokenStore.hasToken } returns flowOf(false)
-        every { dao.observe() } returns flowOf(null)
+    fun `room upsert failure cleans token and returns TokenPersistFailed`() = runTest {
+        stubCommonFlows()
+        coEvery { api.pairDevice(any()) } returns Response.success(successPairResponse())
+        coEvery { dao.upsert(any()) } throws RuntimeException("room failed")
 
+        val result = repository().pairDevice("AB12-CD34", "Kitchen Hot 1")
+        assertTrue(result is Result.Failure)
+        assertTrue((result as Result.Failure).error is AppError.TokenPersistFailed)
+        coVerify(exactly = 1) { tokenStore.saveToken("secret-once") }
+        coVerify(exactly = 1) { tokenStore.clear() }
+        coVerify(exactly = 1) { dao.clear() }
+    }
+
+    @Test
+    fun `invalid pairing code maps to PairingCodeInvalid`() = runTest {
+        stubCommonFlows()
         val body = """{"code":["Invalid or unavailable pairing code."]}"""
             .toResponseBody("application/json".toMediaType())
         coEvery { api.pairDevice(any()) } returns Response.error(400, body)
@@ -111,5 +116,67 @@ class DeviceRepositoryPairingTest {
         val result = repository().pairDevice("BAD", "Device")
         assertTrue(result is Result.Failure)
         assertTrue((result as Result.Failure).error is AppError.PairingCodeInvalid)
+    }
+
+    @Test
+    fun `changing server url while paired is rejected`() = runTest {
+        val entity = RegisteredDeviceEntity(
+            id = "11111111-1111-1111-1111-111111111111",
+            name = "Kitchen Hot 1",
+            deviceType = "KITCHEN",
+            role = "KITCHEN",
+            kitchenStationCode = "HOT",
+            isActive = true,
+            registeredAt = null,
+            appVersion = "1.0.0",
+        )
+        stubCommonFlows(pairedDevice = entity, hasToken = true)
+
+        val result = repository().saveServerBaseUrl("http://10.0.0.2:8000")
+        assertTrue(result is Result.Failure)
+        assertTrue((result as Result.Failure).error is AppError.ServerUrlChangeRequiresReset)
+        coVerify(exactly = 0) { preferences.setServerBaseUrl(any()) }
+    }
+
+    @Test
+    fun `same server url while paired is allowed`() = runTest {
+        val entity = RegisteredDeviceEntity(
+            id = "11111111-1111-1111-1111-111111111111",
+            name = "Kitchen Hot 1",
+            deviceType = "KITCHEN",
+            role = "KITCHEN",
+            kitchenStationCode = null,
+            isActive = true,
+            registeredAt = null,
+            appVersion = "1.0.0",
+        )
+        stubCommonFlows(pairedDevice = entity, hasToken = true)
+
+        val result = repository().saveServerBaseUrl("http://192.168.1.10:8000/")
+        assertTrue(result is Result.Success)
+        coVerify(exactly = 1) { preferences.setServerBaseUrl("http://192.168.1.10:8000") }
+    }
+
+    @Test
+    fun `public http url is rejected even when not paired`() = runTest {
+        stubCommonFlows()
+        val result = repository().saveServerBaseUrl("http://8.8.8.8:8000")
+        assertTrue(result is Result.Failure)
+        assertTrue((result as Result.Failure).error is AppError.InsecureServerUrl)
+    }
+
+    @Test
+    fun `reconcile clears token without snapshot`() = runTest {
+        stubCommonFlows(pairedDevice = null, hasToken = true)
+        repository().reconcileLocalRegistration()
+        coVerify(exactly = 1) { tokenStore.clear() }
+        coVerify(exactly = 1) { dao.clear() }
+        coVerify(exactly = 1) { preferences.clearRegistrationData() }
+    }
+
+    @Test
+    fun `isPaired requires both token and snapshot`() = runTest {
+        stubCommonFlows(pairedDevice = null, hasToken = true)
+        assertEquals(false, repository().isPaired.first())
     }
 }

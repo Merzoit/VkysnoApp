@@ -101,4 +101,27 @@ class AuthInterceptorTest {
         assertTrue(AuthInterceptor.isPublicPath("/api/v1/devices/pair/"))
         assertTrue(AuthInterceptor.isPublicPath("/api/v1/devices/pair"))
     }
+
+    @Test
+    fun `decryption failure does not send empty device token`() {
+        coEvery { tokenStore.readTokenOrNull() } throws
+            ru.vkysno.app.core.security.TokenDecryptionException("bad key")
+        server.enqueue(MockResponse().setResponseCode(200))
+        val client = OkHttpClient.Builder()
+            .addInterceptor(AuthInterceptor(preferences, tokenStore))
+            .build()
+
+        try {
+            client.newCall(
+                Request.Builder()
+                    .url(server.url("/api/v1/devices/heartbeat/"))
+                    .post(ByteArray(0).toRequestBody(null))
+                    .build(),
+            ).execute()
+            org.junit.Assert.fail("expected IOException")
+        } catch (_: java.io.IOException) {
+            // expected — request aborted before sending a corrupt token
+        }
+        assertEquals(0, server.requestCount)
+    }
 }

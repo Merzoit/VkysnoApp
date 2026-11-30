@@ -73,7 +73,19 @@ class ServerSetupViewModel @Inject constructor(
                     addressInput = normalized,
                 )
             }
-            deviceRepository.saveServerBaseUrl(normalized)
+            when (val save = deviceRepository.saveServerBaseUrl(normalized)) {
+                is Result.Failure -> {
+                    _state.update {
+                        it.copy(
+                            isChecking = false,
+                            connected = false,
+                            errorMessage = save.error.toUserMessage(),
+                        )
+                    }
+                    return@launch
+                }
+                is Result.Success -> Unit
+            }
             when (val result = deviceRepository.checkHealth()) {
                 is Result.Success -> {
                     _state.update {

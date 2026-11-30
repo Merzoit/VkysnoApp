@@ -1,11 +1,14 @@
 package ru.vkysno.app.data.repository
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import ru.vkysno.app.BuildConfig
 import ru.vkysno.app.core.database.RegisteredDeviceDao
 import ru.vkysno.app.core.database.RegisteredDeviceEntity
 import ru.vkysno.app.core.datastore.AppPreferences
+import ru.vkysno.app.core.network.ServerUrlValidator
 import ru.vkysno.app.core.security.SecureDeviceTokenStore
 import ru.vkysno.app.core.security.TokenDecryptionException
 import ru.vkysno.app.data.remote.NetworkErrorMapper
@@ -38,10 +41,30 @@ class DeviceRepositoryImpl @Inject constructor(
 
     override val lastHealthCheckAt: Flow<String?> = preferences.lastHealthCheckAt
 
-    override val isPaired: Flow<Boolean> = tokenStore.hasToken
+    override val isPaired: Flow<Boolean> = combine(
+        tokenStore.hasToken,
+        deviceDao.observe(),
+    ) { hasToken, device -> hasToken && device != null }
 
-    override suspend fun saveServerBaseUrl(url: String) {
-        preferences.setServerBaseUrl(url)
+    override val isAuthRevoked: Flow<Boolean> = preferences.deviceAuthRevoked
+
+    override suspend fun saveServerBaseUrl(url: String): Result<Unit> {
+        val validation = ServerUrlValidator.validateAndNormalize(url)
+        if (!validation.isValid || validation.normalizedUrl == null) {
+            return Result.Failure(
+                AppError.InsecureServerUrl(
+                    validation.errorMessage ?: "Некорректный адрес сервера",
+                ),
+            )
+        }
+        val normalized = validation.normalizedUrl
+        val current = preferences.serverBaseUrl.first()
+        val paired = isPaired.first()
+        if (paired && !current.isNullOrBlank() && current != normalized) {
+            return Result.Failure(AppError.ServerUrlChangeRequiresReset)
+        }
+        preferences.setServerBaseUrl(normalized)
+        return Result.Success(Unit)
     }
 
     override suspend fun getOrCreateDeviceUuid(): String =
@@ -93,15 +116,18 @@ class DeviceRepositoryImpl @Inject constructor(
                 return Result.Failure(AppError.Unknown("Сервер не вернул device token"))
             }
 
+            val entity = body.device.toEntity()
             try {
                 tokenStore.saveToken(token)
+                deviceDao.upsert(entity)
+                preferences.setDeviceAuthRevoked(false)
             } catch (_: Throwable) {
-                // Do not treat as success — server may have consumed the pairing code.
+                // Compensating cleanup — never leave isPaired=true without a snapshot.
+                runCatching { tokenStore.clear() }
+                runCatching { deviceDao.clear() }
                 return Result.Failure(AppError.TokenPersistFailed)
             }
 
-            val entity = body.device.toEntity()
-            deviceDao.upsert(entity)
             Result.Success(entity.toDomain())
         } catch (t: Throwable) {
             Result.Failure(errorMapper.fromThrowable(t))
@@ -109,16 +135,24 @@ class DeviceRepositoryImpl @Inject constructor(
     }
 
     override suspend fun sendHeartbeat(): Result<Unit> {
+        if (preferences.deviceAuthRevoked.first()) {
+            return Result.Failure(AppError.Unauthorized)
+        }
         return try {
             val response = api.heartbeat(
                 HeartbeatRequestDto(appVersion = BuildConfig.VERSION_NAME),
             )
             if (!response.isSuccessful) {
-                return Result.Failure(errorMapper.fromHttp(response.code(), response.errorBody()))
+                val error = errorMapper.fromHttp(response.code(), response.errorBody())
+                if (error is AppError.Unauthorized) {
+                    markAuthRevoked()
+                }
+                return Result.Failure(error)
             }
             preferences.setLastHealthCheckAt(Instant.now().toString())
             Result.Success(Unit)
-        } catch (t: TokenDecryptionException) {
+        } catch (_: TokenDecryptionException) {
+            markAuthRevoked()
             Result.Failure(AppError.Unauthorized)
         } catch (t: Throwable) {
             Result.Failure(errorMapper.fromThrowable(t))
@@ -131,6 +165,20 @@ class DeviceRepositoryImpl @Inject constructor(
         preferences.clearRegistrationData()
     }
 
+    override suspend fun reconcileLocalRegistration() {
+        val hasToken = tokenStore.hasToken.first()
+        val device = deviceDao.get()
+        if (hasToken xor (device != null)) {
+            // Incomplete pairing leftovers — wipe secrets and snapshot, keep server URL.
+            runCatching { tokenStore.clear() }
+            runCatching { deviceDao.clear() }
+            preferences.clearRegistrationData()
+        }
+    }
+
+    override suspend fun markAuthRevoked() {
+        preferences.setDeviceAuthRevoked(true)
+    }
 }
 
 private fun RegisteredDeviceEntity.toDomain() = RegisteredDevice(

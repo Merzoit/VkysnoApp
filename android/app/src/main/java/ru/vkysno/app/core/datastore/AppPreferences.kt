@@ -52,6 +52,12 @@ class AppPreferences @Inject constructor(
         }
         .map { it[PreferencesKeys.LAST_HEALTH_CHECK_AT] }
 
+    val deviceAuthRevoked: Flow<Boolean> = dataStore.data
+        .catch { e ->
+            if (e is IOException) emit(emptyPreferences()) else throw e
+        }
+        .map { it[PreferencesKeys.DEVICE_AUTH_REVOKED] == true }
+
     suspend fun setServerBaseUrl(url: String) {
         dataStore.edit { it[PreferencesKeys.SERVER_BASE_URL] = url }
     }
@@ -93,12 +99,23 @@ class AppPreferences @Inject constructor(
         dataStore.edit { it[PreferencesKeys.LAST_HEALTH_CHECK_AT] = isoTimestamp }
     }
 
+    suspend fun setDeviceAuthRevoked(revoked: Boolean) {
+        dataStore.edit { prefs ->
+            if (revoked) {
+                prefs[PreferencesKeys.DEVICE_AUTH_REVOKED] = true
+            } else {
+                prefs.remove(PreferencesKeys.DEVICE_AUTH_REVOKED)
+            }
+        }
+    }
+
     suspend fun clearRegistrationData() {
         dataStore.edit { prefs ->
             prefs.remove(PreferencesKeys.DEVICE_TOKEN_CIPHERTEXT)
             prefs.remove(PreferencesKeys.DEVICE_TOKEN_IV)
             prefs.remove(PreferencesKeys.DEVICE_UUID)
             prefs.remove(PreferencesKeys.LAST_HEALTH_CHECK_AT)
+            prefs.remove(PreferencesKeys.DEVICE_AUTH_REVOKED)
             // Server URL is kept so reconnect is easier after re-pairing.
         }
     }

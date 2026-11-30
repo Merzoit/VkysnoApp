@@ -5,6 +5,8 @@ import okhttp3.Interceptor
 import okhttp3.Response
 import ru.vkysno.app.core.datastore.AppPreferences
 import ru.vkysno.app.core.security.SecureDeviceTokenStore
+import ru.vkysno.app.core.security.TokenDecryptionException
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -28,9 +30,14 @@ class AuthInterceptor @Inject constructor(
         }
 
         val deviceId = runBlocking { preferences.getOrCreateDeviceUuid() }
-        val token = runBlocking { tokenStore.readTokenOrNull() }
+        val token = try {
+            runBlocking { tokenStore.readTokenOrNull() }
+        } catch (_: TokenDecryptionException) {
+            throw IOException("Device token cannot be decrypted; re-pairing required")
+        }
 
         if (token.isNullOrBlank()) {
+            // Do not send empty/missing token headers on protected routes.
             return chain.proceed(request)
         }
 

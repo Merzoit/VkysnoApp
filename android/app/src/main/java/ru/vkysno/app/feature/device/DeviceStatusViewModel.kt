@@ -1,10 +1,8 @@
 package ru.vkysno.app.feature.device
 
-import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
-import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -12,7 +10,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import ru.vkysno.app.core.work.HeartbeatScheduler
+import ru.vkysno.app.core.work.HeartbeatCoordinator
+import ru.vkysno.app.domain.model.AppError
 import ru.vkysno.app.domain.model.RegisteredDevice
 import ru.vkysno.app.domain.repository.DeviceRepository
 import ru.vkysno.app.domain.repository.Result
@@ -25,12 +24,13 @@ data class DeviceStatusUiState(
     val connectionLabel: String = "Не проверено",
     val isRefreshing: Boolean = false,
     val errorMessage: String? = null,
+    val authRevoked: Boolean = false,
 )
 
 @HiltViewModel
 class DeviceStatusViewModel @Inject constructor(
     private val deviceRepository: DeviceRepository,
-    @ApplicationContext private val context: Context,
+    private val heartbeatCoordinator: HeartbeatCoordinator,
 ) : ViewModel() {
 
     private val refreshState = MutableStateFlow(
@@ -41,15 +41,21 @@ class DeviceStatusViewModel @Inject constructor(
         deviceRepository.registeredDevice,
         deviceRepository.serverBaseUrl,
         deviceRepository.lastHealthCheckAt,
+        deviceRepository.isAuthRevoked,
         refreshState,
-    ) { device, url, lastCheck, refresh ->
+    ) { device, url, lastCheck, revoked, refresh ->
         DeviceStatusUiState(
             device = device,
             serverUrl = url,
             lastCheckAt = lastCheck,
-            connectionLabel = refresh.connectionLabel,
+            connectionLabel = if (revoked) "Требуется повторная регистрация" else refresh.connectionLabel,
             isRefreshing = refresh.isRefreshing,
-            errorMessage = refresh.errorMessage,
+            errorMessage = if (revoked) {
+                AppError.Unauthorized.toUserMessage()
+            } else {
+                refresh.errorMessage
+            },
+            authRevoked = revoked,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -58,7 +64,8 @@ class DeviceStatusViewModel @Inject constructor(
     )
 
     init {
-        HeartbeatScheduler.enqueue(context)
+        // KEEP policy — safe on every launch of a paired device screen.
+        heartbeatCoordinator.ensureScheduled()
         refreshConnection()
     }
 
@@ -81,8 +88,14 @@ class DeviceStatusViewModel @Inject constructor(
                             },
                         )
                     }
-                    // Soft heartbeat after successful health — non-blocking follow-up.
-                    deviceRepository.sendHeartbeat()
+                    when (val beat = deviceRepository.sendHeartbeat()) {
+                        is Result.Failure -> {
+                            if (beat.error is AppError.Unauthorized) {
+                                heartbeatCoordinator.cancel()
+                            }
+                        }
+                        is Result.Success -> Unit
+                    }
                 }
                 is Result.Failure -> {
                     refreshState.update {

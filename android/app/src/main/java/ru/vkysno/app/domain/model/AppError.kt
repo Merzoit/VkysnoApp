@@ -9,6 +9,8 @@ sealed class AppError {
     data object PairingCodeInvalid : AppError()
     data object DeviceAlreadyRegistered : AppError()
     data object TokenPersistFailed : AppError()
+    data object ServerUrlChangeRequiresReset : AppError()
+    data class InsecureServerUrl(val message: String) : AppError()
     data class Server(val httpCode: Int, val message: String) : AppError()
     data class Unknown(val message: String) : AppError()
 
@@ -21,7 +23,10 @@ sealed class AppError {
         PairingCodeInvalid -> "Код недействителен, истёк или уже использован"
         DeviceAlreadyRegistered -> "Это устройство уже зарегистрировано"
         TokenPersistFailed ->
-            "Не удалось сохранить ключ устройства. Сервер мог использовать код — запросите новый код pairing"
+            "Не удалось сохранить данные регистрации. Сервер мог использовать код — запросите новый код pairing"
+        ServerUrlChangeRequiresReset ->
+            "Смена адреса сервера при активной регистрации запрещена. Сначала сбросьте регистрацию"
+        is InsecureServerUrl -> message
         is Server -> message
         is Unknown -> message
     }

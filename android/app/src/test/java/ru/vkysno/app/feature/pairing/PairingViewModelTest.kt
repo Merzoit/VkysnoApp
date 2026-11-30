@@ -1,8 +1,8 @@
 package ru.vkysno.app.feature.pairing
 
-import app.cash.turbine.test
 import io.mockk.coEvery
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -16,6 +16,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import ru.vkysno.app.core.work.HeartbeatCoordinator
 import ru.vkysno.app.domain.model.AppError
 import ru.vkysno.app.domain.model.RegisteredDevice
 import ru.vkysno.app.domain.repository.DeviceRepository
@@ -26,13 +27,15 @@ class PairingViewModelTest {
 
     private val dispatcher = StandardTestDispatcher()
     private lateinit var repository: DeviceRepository
+    private lateinit var heartbeatCoordinator: HeartbeatCoordinator
     private lateinit var viewModel: PairingViewModel
 
     @Before
     fun setUp() {
         Dispatchers.setMain(dispatcher)
         repository = mockk()
-        viewModel = PairingViewModel(repository)
+        heartbeatCoordinator = mockk(relaxed = true)
+        viewModel = PairingViewModel(repository, heartbeatCoordinator)
     }
 
     @After
@@ -41,7 +44,7 @@ class PairingViewModelTest {
     }
 
     @Test
-    fun `successful pairing updates state with device`() = runTest {
+    fun `successful pairing updates state and schedules heartbeat`() = runTest {
         val device = RegisteredDevice(
             id = "id-1",
             name = "Kitchen Hot 1",
@@ -59,13 +62,11 @@ class PairingViewModelTest {
         viewModel.submit()
         advanceUntilIdle()
 
-        viewModel.state.test {
-            val state = awaitItem()
-            assertEquals(device, state.pairedDevice)
-            assertNull(state.errorMessage)
-            assertTrue(!state.isSubmitting)
-            cancelAndIgnoreRemainingEvents()
-        }
+        val state = viewModel.state.value
+        assertEquals(device, state.pairedDevice)
+        assertNull(state.errorMessage)
+        assertTrue(!state.isSubmitting)
+        verify(exactly = 1) { heartbeatCoordinator.ensureScheduled() }
     }
 
     @Test
@@ -80,6 +81,7 @@ class PairingViewModelTest {
         val state = viewModel.state.value
         assertNull(state.pairedDevice)
         assertEquals(AppError.PairingCodeInvalid.toUserMessage(), state.errorMessage)
+        verify(exactly = 0) { heartbeatCoordinator.ensureScheduled() }
     }
 
     @Test

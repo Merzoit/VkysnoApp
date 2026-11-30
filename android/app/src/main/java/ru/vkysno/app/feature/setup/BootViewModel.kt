@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import ru.vkysno.app.domain.repository.DeviceRepository
 import javax.inject.Inject
 
@@ -19,8 +20,14 @@ enum class BootDestination {
 
 @HiltViewModel
 class BootViewModel @Inject constructor(
-    deviceRepository: DeviceRepository,
+    private val deviceRepository: DeviceRepository,
 ) : ViewModel() {
+
+    init {
+        viewModelScope.launch {
+            deviceRepository.reconcileLocalRegistration()
+        }
+    }
 
     val state: StateFlow<BootDestination> = combine(
         deviceRepository.serverBaseUrl,

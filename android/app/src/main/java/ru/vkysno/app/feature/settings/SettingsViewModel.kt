@@ -1,10 +1,8 @@
 package ru.vkysno.app.feature.settings
 
-import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
-import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -13,13 +11,15 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import ru.vkysno.app.core.network.ServerUrlValidator
-import ru.vkysno.app.core.work.HeartbeatScheduler
+import ru.vkysno.app.core.work.HeartbeatCoordinator
+import ru.vkysno.app.domain.model.HealthStatus
 import ru.vkysno.app.domain.repository.DeviceRepository
 import ru.vkysno.app.domain.repository.Result
 import javax.inject.Inject
 
 data class SettingsUiState(
     val addressInput: String = "",
+    val isPaired: Boolean = false,
     val isChecking: Boolean = false,
     val message: String? = null,
     val isError: Boolean = false,
@@ -29,17 +29,19 @@ data class SettingsUiState(
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
     private val deviceRepository: DeviceRepository,
-    @ApplicationContext private val context: Context,
+    private val heartbeatCoordinator: HeartbeatCoordinator,
 ) : ViewModel() {
 
     private val local = MutableStateFlow(SettingsLocal())
 
     val state: StateFlow<SettingsUiState> = combine(
         deviceRepository.serverBaseUrl,
+        deviceRepository.isPaired,
         local,
-    ) { url, loc ->
+    ) { url, paired, loc ->
         SettingsUiState(
             addressInput = loc.addressOverride ?: url.orEmpty(),
+            isPaired = paired,
             isChecking = loc.isChecking,
             message = loc.message,
             isError = loc.isError,
@@ -52,12 +54,17 @@ class SettingsViewModel @Inject constructor(
     )
 
     fun onAddressChange(value: String) {
+        if (state.value.isPaired) return
         local.update {
             it.copy(addressOverride = value, message = null, isError = false)
         }
     }
 
     fun saveAndCheck() {
+        if (state.value.isPaired) {
+            checkCurrentServer()
+            return
+        }
         val validation = ServerUrlValidator.validateAndNormalize(state.value.addressInput)
         if (!validation.isValid || validation.normalizedUrl == null) {
             local.update {
@@ -78,40 +85,68 @@ class SettingsViewModel @Inject constructor(
                     isError = false,
                 )
             }
-            deviceRepository.saveServerBaseUrl(normalized)
-            when (val result = deviceRepository.checkHealth()) {
-                is Result.Success -> {
-                    local.update {
-                        it.copy(
-                            isChecking = false,
-                            message = if (result.data.isHealthy) {
-                                "Соединение успешно (${result.data.status})"
-                            } else {
-                                "Сервер ответил: ${result.data.status}"
-                            },
-                            isError = !result.data.isHealthy,
-                        )
-                    }
-                }
+            when (val save = deviceRepository.saveServerBaseUrl(normalized)) {
                 is Result.Failure -> {
                     local.update {
                         it.copy(
                             isChecking = false,
-                            message = result.error.toUserMessage(),
+                            message = save.error.toUserMessage(),
                             isError = true,
                         )
                     }
+                    return@launch
                 }
+                is Result.Success -> Unit
             }
+            publishHealthResult(deviceRepository.checkHealth())
+        }
+    }
+
+    fun checkCurrentServer() {
+        viewModelScope.launch {
+            local.update { it.copy(isChecking = true, message = null, isError = false) }
+            publishHealthResult(deviceRepository.checkHealth())
         }
     }
 
     fun clearRegistration() {
         viewModelScope.launch {
-            HeartbeatScheduler.cancel(context)
+            heartbeatCoordinator.cancel()
             deviceRepository.clearRegistration()
             local.update {
-                it.copy(registrationCleared = true, message = "Регистрация сброшена")
+                it.copy(
+                    registrationCleared = true,
+                    message = "Регистрация сброшена. Теперь можно изменить адрес сервера.",
+                    isError = false,
+                    addressOverride = null,
+                )
+            }
+        }
+    }
+
+    private fun publishHealthResult(result: Result<HealthStatus>) {
+        when (result) {
+            is Result.Success -> {
+                local.update {
+                    it.copy(
+                        isChecking = false,
+                        message = if (result.data.isHealthy) {
+                            "Соединение успешно (${result.data.status})"
+                        } else {
+                            "Сервер ответил: ${result.data.status}"
+                        },
+                        isError = !result.data.isHealthy,
+                    )
+                }
+            }
+            is Result.Failure -> {
+                local.update {
+                    it.copy(
+                        isChecking = false,
+                        message = result.error.toUserMessage(),
+                        isError = true,
+                    )
+                }
             }
         }
     }

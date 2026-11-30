@@ -6,7 +6,7 @@ import androidx.room.RoomDatabase
 @Database(
     entities = [RegisteredDeviceEntity::class],
     version = 1,
-    exportSchema = false,
+    exportSchema = true,
 )
 abstract class VkysnoDatabase : RoomDatabase() {
     abstract fun registeredDeviceDao(): RegisteredDeviceDao

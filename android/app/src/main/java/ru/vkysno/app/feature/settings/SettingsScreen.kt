@@ -46,20 +46,39 @@ fun SettingsScreen(
             style = MaterialTheme.typography.headlineSmall,
         )
 
+        if (state.isPaired) {
+            Text(
+                text = "Устройство зарегистрировано. Смена адреса сервера запрещена, " +
+                    "пока не сброшена регистрация (иначе Device Token мог бы уйти на другой хост).",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f),
+            )
+        }
+
         OutlinedTextField(
             value = state.addressInput,
             onValueChange = viewModel::onAddressChange,
             modifier = Modifier.fillMaxWidth(),
             label = { Text("Адрес сервера") },
             singleLine = true,
+            enabled = !state.isPaired,
+            readOnly = state.isPaired,
         )
 
         Button(
-            onClick = viewModel::saveAndCheck,
+            onClick = {
+                if (state.isPaired) viewModel.checkCurrentServer() else viewModel.saveAndCheck()
+            },
             enabled = !state.isChecking,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("Сохранить и проверить")
+            Text(
+                when {
+                    state.isChecking -> "Проверка…"
+                    state.isPaired -> "Проверить текущий сервер"
+                    else -> "Сохранить и проверить"
+                },
+            )
         }
 
         if (state.isChecking) {
@@ -78,8 +97,9 @@ fun SettingsScreen(
         }
 
         Text(
-            text = "Сброс регистрации удалит локальный Device UUID, зашифрованный токен " +
-                "и сведения об устройстве. Потребуется новый pairing code.",
+            text = "Сброс регистрации удалит локальный Device UUID, зашифрованный токен, " +
+                "ключ Keystore и сведения об устройстве. Адрес сервера сохранится. " +
+                "Потребуется новый pairing code.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
         )

@@ -6,6 +6,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.Response
 import ru.vkysno.app.core.datastore.AppPreferences
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -20,10 +21,15 @@ class DynamicBaseUrlInterceptor @Inject constructor(
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
         val base = runBlocking { preferences.serverBaseUrl.first() }
-            ?: return chain.proceed(original)
+            ?: throw IOException("Адрес сервера не настроен")
+
+        val denyStored = ServerUrlValidator.denyReasonForBaseUrl(base)
+        if (denyStored != null) {
+            throw IOException(denyStored)
+        }
 
         val baseHttpUrl = base.toHttpUrlOrNull()
-            ?: return chain.proceed(original)
+            ?: throw IOException("Некорректный адрес сервера")
 
         val newUrl = original.url.newBuilder()
             .scheme(baseHttpUrl.scheme)

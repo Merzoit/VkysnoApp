@@ -18,6 +18,9 @@ import ru.vkysno.app.core.database.VkysnoDatabase
 import ru.vkysno.app.core.network.AuthInterceptor
 import ru.vkysno.app.core.network.DynamicBaseUrlInterceptor
 import ru.vkysno.app.core.network.SafeHttpLoggingInterceptor
+import ru.vkysno.app.core.network.ServerUrlPolicyInterceptor
+import ru.vkysno.app.core.work.AndroidHeartbeatCoordinator
+import ru.vkysno.app.core.work.HeartbeatCoordinator
 import ru.vkysno.app.data.remote.VkysnoApi
 import ru.vkysno.app.data.repository.DeviceRepositoryImpl
 import ru.vkysno.app.domain.repository.DeviceRepository
@@ -39,6 +42,7 @@ object NetworkModule {
     @Singleton
     fun provideOkHttpClient(
         dynamicBaseUrlInterceptor: DynamicBaseUrlInterceptor,
+        serverUrlPolicyInterceptor: ServerUrlPolicyInterceptor,
         authInterceptor: AuthInterceptor,
         loggingInterceptor: SafeHttpLoggingInterceptor,
     ): OkHttpClient =
@@ -46,7 +50,12 @@ object NetworkModule {
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
+            // Never follow redirects automatically: cross-host redirects must not
+            // carry X-Device-Token / X-Device-Id to another host.
+            .followRedirects(false)
+            .followSslRedirects(false)
             .addInterceptor(dynamicBaseUrlInterceptor)
+            .addInterceptor(serverUrlPolicyInterceptor)
             .addInterceptor(authInterceptor)
             .addInterceptor(loggingInterceptor)
             .build()
@@ -75,7 +84,7 @@ object DatabaseModule {
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): VkysnoDatabase =
         Room.databaseBuilder(context, VkysnoDatabase::class.java, "vkysno.db")
-            .fallbackToDestructiveMigration()
+            // No destructive fallback — missing migrations must fail loudly.
             .build()
 
     @Provides
@@ -90,4 +99,8 @@ abstract class RepositoryModule {
     @Binds
     @Singleton
     abstract fun bindDeviceRepository(impl: DeviceRepositoryImpl): DeviceRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindHeartbeatCoordinator(impl: AndroidHeartbeatCoordinator): HeartbeatCoordinator
 }
