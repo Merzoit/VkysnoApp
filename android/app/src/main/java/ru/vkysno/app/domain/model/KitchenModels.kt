@@ -45,6 +45,8 @@ data class PendingKitchenStatusOp(
     val itemId: String,
     val targetStatus: KitchenItemStatus,
     val operationId: String,
+    /** Status observed when the operation was first started (for reconciliation). */
+    val baselineStatus: KitchenItemStatus,
     val unknownResult: Boolean = false,
     val idempotencyConflict: Boolean = false,
 )

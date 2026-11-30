@@ -1,6 +1,7 @@
 package ru.vkysno.app.data.remote.kitchen
 
 import com.squareup.moshi.Moshi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,6 +29,7 @@ import ru.vkysno.app.core.security.SecureDeviceTokenStore
 import ru.vkysno.app.core.security.TokenDecryptionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -74,7 +76,9 @@ class KitchenWebSocketClient @Inject constructor(
     val events: SharedFlow<KitchenRealtimeEvent> = _events.asSharedFlow()
 
     private val started = AtomicBoolean(false)
+    private val connectGeneration = AtomicInteger(0)
     private var socket: WebSocket? = null
+    private var connectJob: Job? = null
     private var reconnectJob: Job? = null
     private var attempt = 0
 
@@ -86,8 +90,11 @@ class KitchenWebSocketClient @Inject constructor(
 
     fun stop() {
         started.set(false)
+        connectGeneration.incrementAndGet()
         reconnectJob?.cancel()
         reconnectJob = null
+        connectJob?.cancel()
+        connectJob = null
         socket?.close(1000, "client_stop")
         socket = null
         _state.value = KitchenWsState.Disconnected
@@ -96,21 +103,27 @@ class KitchenWebSocketClient @Inject constructor(
     private fun connect() {
         if (!started.get()) return
         reconnectJob?.cancel()
-        scope.launch {
+        connectJob?.cancel()
+        val generation = connectGeneration.get()
+        connectJob = scope.launch {
             try {
+                if (!isCurrentGeneration(generation)) return@launch
                 _state.value = KitchenWsState.Connecting
                 val base = preferences.serverBaseUrl.first()
                     ?: throw IllegalStateException("server url missing")
+                if (!isCurrentGeneration(generation)) return@launch
                 val deny = ServerUrlValidator.denyReasonForBaseUrl(base)
                 if (deny != null) throw IllegalStateException(deny)
 
                 val wsUrl = toWebSocketUrl(base)
                 val deviceId = preferences.getOrCreateDeviceUuid()
+                if (!isCurrentGeneration(generation)) return@launch
                 val token = try {
                     tokenStore.readTokenOrNull()
                 } catch (_: TokenDecryptionException) {
                     null
                 }
+                if (!isCurrentGeneration(generation)) return@launch
                 if (token.isNullOrBlank()) {
                     _state.value = KitchenWsState.Failed
                     _events.emit(KitchenRealtimeEvent.Error("Device token отсутствует"))
@@ -126,9 +139,13 @@ class KitchenWebSocketClient @Inject constructor(
                     .header("Origin", origin)
                     .build()
 
+                if (!isCurrentGeneration(generation)) return@launch
                 socket?.cancel()
-                socket = wsClient.newWebSocket(request, Listener())
+                socket = wsClient.newWebSocket(request, Listener(generation))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (!isCurrentGeneration(generation)) return@launch
                 _state.value = KitchenWsState.Failed
                 _events.emit(KitchenRealtimeEvent.Error(e.message ?: "WebSocket connect failed"))
                 scheduleReconnect()
@@ -139,27 +156,44 @@ class KitchenWebSocketClient @Inject constructor(
     private fun scheduleReconnect() {
         if (!started.get()) return
         reconnectJob?.cancel()
+        val generation = connectGeneration.get()
         reconnectJob = scope.launch {
-            val delayMs = (1000L * (1L shl attempt.coerceAtMost(5))).coerceAtMost(30_000L)
-            attempt += 1
-            delay(delayMs)
-            if (isActive && started.get()) {
-                connect()
+            try {
+                val delayMs = (1000L * (1L shl attempt.coerceAtMost(5))).coerceAtMost(30_000L)
+                attempt += 1
+                delay(delayMs)
+                if (isActive && isCurrentGeneration(generation) && started.get()) {
+                    connect()
+                }
+            } catch (e: CancellationException) {
+                throw e
             }
         }
     }
 
-    private inner class Listener : WebSocketListener() {
+    private fun isCurrentGeneration(generation: Int): Boolean {
+        return started.get() && connectGeneration.get() == generation
+    }
+
+    private inner class Listener(
+        private val generation: Int,
+    ) : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (!isCurrentGeneration(generation)) {
+                webSocket.cancel()
+                return
+            }
             attempt = 0
             _state.value = KitchenWsState.Connected
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (!isCurrentGeneration(generation)) return
             scope.launch { handleMessage(text) }
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+            if (!isCurrentGeneration(generation)) return
             scope.launch {
                 _events.emit(KitchenRealtimeEvent.Error("binary_not_supported"))
             }
@@ -170,11 +204,14 @@ class KitchenWebSocketClient @Inject constructor(
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (!isCurrentGeneration(generation)) return
             _state.value = KitchenWsState.Disconnected
             if (started.get()) scheduleReconnect()
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (!isCurrentGeneration(generation)) return
+            if (t is CancellationException) return
             _state.value = KitchenWsState.Failed
             scope.launch {
                 _events.emit(KitchenRealtimeEvent.Error(t.message ?: "websocket failure"))

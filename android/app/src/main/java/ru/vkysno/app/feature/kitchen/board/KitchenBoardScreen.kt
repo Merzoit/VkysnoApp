@@ -272,19 +272,30 @@ private fun KitchenItemCard(
             }
             Text("Ожидание: ${ui.waitingLabel}", color = Color(0xFFB3E5FC), fontSize = 18.sp)
             Text("Статус: ${item.status}", color = Color(0xFFBDBDBD), fontSize = 16.sp)
+            ui.statusHint?.let { hint ->
+                Text(
+                    hint,
+                    color = if (ui.idempotencyConflict) Color(0xFFFF8A80) else Color(0xFFFFCC80),
+                    fontSize = 14.sp,
+                )
+            }
             if (ui.unknownResult) {
                 Text(
-                    "Повтор использует тот же operation_id",
+                    "Повтор отправит прежний operation_id и payload",
                     color = Color(0xFFFFCC80),
                     fontSize = 14.sp,
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ui.actions.forEach { action ->
-                    val label = when (action) {
-                        KitchenItemStatus.PREPARING -> "Готовить"
-                        KitchenItemStatus.READY -> "Готово"
-                        KitchenItemStatus.CANCELLED -> "Отмена"
+                    val isRetry = ui.unknownResult && action == ui.pendingTarget
+                    val label = when {
+                        isRetry && action == KitchenItemStatus.PREPARING -> "Повторить: Готовить"
+                        isRetry && action == KitchenItemStatus.READY -> "Повторить: Готово"
+                        isRetry && action == KitchenItemStatus.CANCELLED -> "Повторить: Отмена"
+                        action == KitchenItemStatus.PREPARING -> "Готовить"
+                        action == KitchenItemStatus.READY -> "Готово"
+                        action == KitchenItemStatus.CANCELLED -> "Отмена"
                         else -> action.name
                     }
                     val colors = when (action) {
@@ -298,7 +309,7 @@ private fun KitchenItemCard(
                     }
                     Button(
                         onClick = { onAction(item.id, action) },
-                        enabled = !ui.isUpdating,
+                        enabled = !ui.isUpdating && !ui.idempotencyConflict,
                         colors = colors,
                         modifier = Modifier.height(56.dp),
                     ) {
@@ -308,7 +319,10 @@ private fun KitchenItemCard(
             }
             if (ui.actions.isEmpty()) {
                 OutlinedButton(onClick = {}, enabled = false) {
-                    Text("Конечный статус", color = Color(0xFF9E9E9E))
+                    Text(
+                        if (ui.idempotencyConflict) "Действия заблокированы" else "Конечный статус",
+                        color = Color(0xFF9E9E9E),
+                    )
                 }
             }
         }

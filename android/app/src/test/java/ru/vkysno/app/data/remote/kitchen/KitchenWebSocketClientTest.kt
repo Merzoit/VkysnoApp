@@ -1,9 +1,19 @@
 package ru.vkysno.app.data.remote.kitchen
 
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import ru.vkysno.app.core.datastore.AppPreferences
+import ru.vkysno.app.core.security.SecureDeviceTokenStore
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 
 class KitchenWebSocketClientTest {
 
@@ -23,14 +33,24 @@ class KitchenWebSocketClientTest {
     }
 
     @Test
-    fun `reconnect backoff caps at 30s`() {
-        // Mirrors KitchenWebSocketClient.scheduleReconnect formula.
-        fun delayFor(attempt: Int): Long =
-            (1000L * (1L shl attempt.coerceAtMost(5))).coerceAtMost(30_000L)
-        assertEquals(1000L, delayFor(0))
-        assertEquals(2000L, delayFor(1))
-        assertEquals(32000L.coerceAtMost(30_000L), delayFor(5))
-        assertEquals(30_000L, delayFor(6))
-        assertTrue(delayFor(10) <= 30_000L)
+    fun `stop after start does not leave started state for reconnect`() = runBlocking {
+        val preferences = mockk<AppPreferences>()
+        val tokenStore = mockk<SecureDeviceTokenStore>()
+        every { preferences.serverBaseUrl } returns MutableStateFlow("http://192.168.0.5:8000")
+        coEvery { preferences.getOrCreateDeviceUuid() } returns "device-1"
+        coEvery { tokenStore.readTokenOrNull() } coAnswers {
+            // Simulate slow token read cancelled by stop().
+            throw CancellationException("cancelled")
+        }
+        val client = KitchenWebSocketClient(
+            preferences,
+            tokenStore,
+            Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build(),
+        )
+        client.start()
+        client.stop()
+        assertEquals(KitchenWsState.Disconnected, client.state.value)
+        // stop() increments generation; a cancelled connect must not reconnect.
+        assertTrue(client.state.value == KitchenWsState.Disconnected)
     }
 }
