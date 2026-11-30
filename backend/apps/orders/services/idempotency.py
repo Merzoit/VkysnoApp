@@ -61,3 +61,21 @@ def hash_create_request(payload: dict) -> str:
     }
     raw = json.dumps(_canon(normalized), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def hash_payment_request(
+    *,
+    operation_id,
+    payment_method: str,
+    payment_reference: str,
+    paid_at,
+) -> str:
+    """Hash normalized confirm-payment payload for strict idempotency."""
+    normalized = {
+        "operation_id": str(operation_id),
+        "payment_method": payment_method or "",
+        "payment_reference": payment_reference or "",
+        "paid_at": _canon(paid_at),
+    }
+    raw = json.dumps(_canon(normalized), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()

@@ -98,6 +98,7 @@ class Order(models.Model):
         choices=PaymentConfirmationSource.choices,
     )
     payment_operation_id = models.UUIDField(null=True, blank=True, unique=True, db_index=True)
+    payment_request_hash = models.CharField(max_length=64, blank=True, default="")
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

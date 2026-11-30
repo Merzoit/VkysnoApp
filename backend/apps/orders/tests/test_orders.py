@@ -437,3 +437,286 @@ def test_unavailable_product_rejected(operator_client, catalog):
     )
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+@pytest.mark.django_db
+def test_inactive_product_rejected(operator_client, catalog):
+    product = catalog["product"]
+    product.is_active = False
+    product.save(update_fields=["is_active"])
+    response = operator_client.post(
+        "/api/v1/orders/", _create_payload(product), format="json"
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+@pytest.mark.django_db
+def test_inactive_category_rejected(operator_client, catalog):
+    product = catalog["product"]
+    category = catalog["category"]
+    category.is_active = False
+    category.save(update_fields=["is_active"])
+    response = operator_client.post(
+        "/api/v1/orders/", _create_payload(product), format="json"
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+@pytest.mark.django_db
+def test_menu_version_future_client_rejected(operator_client, catalog):
+    product = catalog["product"]
+    future = product.version + 5
+    payload = _create_payload(product, menu_version=future)
+    response = operator_client.post("/api/v1/orders/", payload, format="json")
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "MENU_VERSION_STALE"
+    assert Order.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_menu_version_current_accepted(operator_client, catalog):
+    product = catalog["product"]
+    payload = _create_payload(product, menu_version=product.version)
+    response = operator_client.post("/api/v1/orders/", payload, format="json")
+    assert response.status_code == 201
+    assert response.json()["menu_version_snapshot"] == product.version
+
+
+@pytest.mark.django_db
+def test_confirm_payment_idempotency_conflict_changed_method(operator_client, catalog):
+    product = catalog["product"]
+    created = operator_client.post(
+        "/api/v1/orders/", _create_payload(product), format="json"
+    ).json()
+    op = str(uuid.uuid4())
+    first = operator_client.post(
+        f"/api/v1/orders/{created['id']}/confirm-payment/",
+        {
+            "operation_id": op,
+            "payment_method": "CASH_EXTERNAL",
+            "payment_reference": "r1",
+            "paid_at": "2026-11-30T12:05:00Z",
+        },
+        format="json",
+    )
+    assert first.status_code == 200
+    conflict = operator_client.post(
+        f"/api/v1/orders/{created['id']}/confirm-payment/",
+        {
+            "operation_id": op,
+            "payment_method": "CARD_EXTERNAL",
+            "payment_reference": "r1",
+            "paid_at": "2026-11-30T12:05:00Z",
+        },
+        format="json",
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+    assert OrderEvent.objects.filter(event_type=OrderEventType.PAYMENT_CONFIRMED).count() == 1
+
+
+@pytest.mark.django_db
+def test_confirm_payment_idempotency_conflict_changed_reference(operator_client, catalog):
+    product = catalog["product"]
+    created = operator_client.post(
+        "/api/v1/orders/", _create_payload(product), format="json"
+    ).json()
+    op = str(uuid.uuid4())
+    first = operator_client.post(
+        f"/api/v1/orders/{created['id']}/confirm-payment/",
+        {
+            "operation_id": op,
+            "payment_method": "CASH_EXTERNAL",
+            "payment_reference": "r1",
+            "paid_at": "2026-11-30T12:05:00Z",
+        },
+        format="json",
+    )
+    assert first.status_code == 200
+    conflict = operator_client.post(
+        f"/api/v1/orders/{created['id']}/confirm-payment/",
+        {
+            "operation_id": op,
+            "payment_method": "CASH_EXTERNAL",
+            "payment_reference": "r2",
+            "paid_at": "2026-11-30T12:05:00Z",
+        },
+        format="json",
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+
+@pytest.mark.django_db
+def test_confirm_payment_different_op_keeps_original_fields(operator_client, catalog):
+    product = catalog["product"]
+    created = operator_client.post(
+        "/api/v1/orders/", _create_payload(product), format="json"
+    ).json()
+    first_op = str(uuid.uuid4())
+    first = operator_client.post(
+        f"/api/v1/orders/{created['id']}/confirm-payment/",
+        {
+            "operation_id": first_op,
+            "payment_method": "CASH_EXTERNAL",
+            "payment_reference": "orig-ref",
+            "paid_at": "2026-11-30T12:05:00Z",
+        },
+        format="json",
+    )
+    assert first.status_code == 200
+    second = operator_client.post(
+        f"/api/v1/orders/{created['id']}/confirm-payment/",
+        {
+            "operation_id": str(uuid.uuid4()),
+            "payment_method": "CARD_EXTERNAL",
+            "payment_reference": "other-ref",
+            "paid_at": "2026-11-30T13:00:00Z",
+        },
+        format="json",
+    )
+    assert second.status_code == 200
+    body = second.json()
+    assert body["payment_method"] == "CASH_EXTERNAL"
+    assert body["payment_reference"] == "orig-ref"
+    assert body["payment_operation_id"] == first_op
+    assert OrderEvent.objects.filter(event_type=OrderEventType.PAYMENT_CONFIRMED).count() == 1
+    assert AuditLog.objects.filter(action="PAYMENT_CONFIRMED", entity_id=created["id"]).count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_create_waits_for_product_lock_and_rejects_stale_price(catalog):
+    """
+    Product rows are locked with select_for_update during create.
+    A concurrent price change that holds the row first becomes visible to create,
+    so a client snapshot with the old price is rejected (PRICE_CONFLICT).
+    """
+    import threading
+    import time
+
+    from django.db import transaction as db_transaction
+
+    from apps.orders.exceptions import PriceConflictError
+    from apps.orders.services.processing import OrderProcessingService, build_create_command
+
+    product = catalog["product"]
+    role, _ = Role.objects.get_or_create(
+        code=RoleCode.OPERATOR, defaults={"name": "Operator"}
+    )
+    user = User.objects.create_user(
+        username=f"lock-user-{uuid.uuid4().hex[:8]}",
+        password="secure-pass-123",
+        role=role,
+    )
+    device = Device.objects.create(
+        name="lock-device",
+        device_type=DeviceType.OPERATOR,
+        role=role,
+        auth_token_hash=hash_secret("lock-token"),
+    )
+    payload = _create_payload(product)
+    locked = threading.Event()
+    outcomes: list[str] = []
+    errors: list[BaseException] = []
+
+    def hold_and_bump_price():
+        connection.close()
+        try:
+            with db_transaction.atomic():
+                locked_product = Product.objects.select_for_update().get(pk=product.pk)
+                locked.set()
+                time.sleep(0.25)
+                locked_product.price = 99900
+                locked_product.save(update_fields=["price"])
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            connection.close()
+
+    def create_after_lock():
+        connection.close()
+        try:
+            assert locked.wait(timeout=2)
+            command = build_create_command(payload)
+            OrderProcessingService().create(command, user=user, device=device)
+            outcomes.append("created")
+        except PriceConflictError:
+            outcomes.append("conflict")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_bump = pool.submit(hold_and_bump_price)
+        f_create = pool.submit(create_after_lock)
+        f_bump.result()
+        f_create.result()
+
+    assert not errors, errors
+    assert outcomes == ["conflict"]
+    assert Order.objects.count() == 0
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_confirm_payment_same_operation(catalog):
+    from apps.orders.services.payment import PaymentConfirmationService
+    from apps.orders.services.processing import OrderProcessingService, build_create_command
+
+    product = catalog["product"]
+    role, _ = Role.objects.get_or_create(
+        code=RoleCode.OPERATOR, defaults={"name": "Operator"}
+    )
+    user = User.objects.create_user(
+        username=f"pay-user-{uuid.uuid4().hex[:8]}",
+        password="secure-pass-123",
+        role=role,
+    )
+    device = Device.objects.create(
+        name="pay-device",
+        device_type=DeviceType.OPERATOR,
+        role=role,
+        auth_token_hash=hash_secret("pay-token"),
+    )
+    order = OrderProcessingService().create(
+        build_create_command(_create_payload(product)),
+        user=user,
+        device=device,
+    )
+    op_id = uuid.uuid4()
+    results: list[Order] = []
+    errors: list[BaseException] = []
+
+    def worker():
+        connection.close()
+        try:
+            confirmed = PaymentConfirmationService().confirm(
+                order.id,
+                operation_id=op_id,
+                payment_method="CASH_EXTERNAL",
+                payment_reference="same",
+                paid_at=None,
+                user=user,
+                device=device,
+            )
+            results.append(confirmed)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(worker) for _ in range(5)]
+        for f in futures:
+            f.result()
+
+    assert not errors, errors
+    assert len(results) == 5
+    assert OrderEvent.objects.filter(
+        order=order, event_type=OrderEventType.PAYMENT_CONFIRMED
+    ).count() == 1
+    assert AuditLog.objects.filter(
+        action="PAYMENT_CONFIRMED", entity_id=str(order.id)
+    ).count() == 1

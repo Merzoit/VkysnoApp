@@ -254,9 +254,10 @@ Offline redeem → клиент **не** ставит заказ с бонуса
 1. Строгая идемпотентность: unique `id` + `create_operation_id` + hash нормализованного payload. Identical replay → существующий заказ; другой payload → `409 IDEMPOTENCY_CONFLICT`.  
 2. `bonus_to_spend > 0` → `400 BONUS_REDEEM_REQUIRED` (loyalty ещё не на этом этапе).  
 3. Snapshot mismatch (name/price/discount/station) → `409 PRICE_CONFLICT`.  
-4. Устаревшая `menu_version` → `409 MENU_VERSION_STALE`.  
-5. `Order.number` — PostgreSQL sequence (`orders_order_number_seq`), не `MAX+1`.  
-6. Persist immutable item snapshots + `ORDER_CREATED`; `payment_status=UNPAID`.
+4. `menu_version` должна **точно** совпадать с каталогом: order-level = `max(Product.version)` по позициям; item snapshot = `Product.version`. Меньше или больше → `409 MENU_VERSION_STALE`.  
+5. Product/category читаются под `SELECT FOR UPDATE` (stable UUID order) в транзакции create.  
+6. `Order.number` — PostgreSQL sequence (`orders_order_number_seq`), не `MAX+1`.  
+7. Persist immutable item snapshots + `ORDER_CREATED`; `payment_status=UNPAID`.
 
 ### 7.2. Confirm payment (OPERATOR)
 
@@ -272,8 +273,10 @@ Offline redeem → клиент **не** ставит заказ с бонуса
 Сервер:
 
 - JWT OPERATOR/ADMIN + active device.  
-- Unique `payment_operation_id`; replay того же op без дублей event/audit.  
-- Уже `PAID` с другим op → без повторных side effects.  
+- Unique `payment_operation_id` + `payment_request_hash` (operation_id, method, reference, paid_at).  
+- Replay того же op с тем же hash → существующий результат без дублей event/audit.  
+- Replay того же op с другим payload → `409 IDEMPOTENCY_CONFLICT`.  
+- Уже `PAID` с другим op → 200 с исходными payment fields, без новых event/AuditLog.  
 - Атомарно: `payment_status=PAID`, audit fields, `AuditLog`, `PAYMENT_CONFIRMED`.
 
 ### 7.3. Cancel

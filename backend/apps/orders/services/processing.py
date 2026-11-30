@@ -7,7 +7,7 @@ from uuid import UUID
 from django.db import IntegrityError, transaction
 from django.utils.dateparse import parse_datetime
 
-from apps.menu.models import Product
+from apps.menu.models import MenuCategory, Product
 from apps.orders.exceptions import (
     BonusRedeemRequiredError,
     IdempotencyConflictError,
@@ -249,9 +249,20 @@ class OrderProcessingService:
         return order
 
     def _load_products(self, items: tuple[CreateOrderItemCommand, ...]) -> dict[UUID, Product]:
-        product_ids = [item.product_id for item in items]
-        qs = Product.objects.select_related("kitchen_station", "category").filter(
-            id__in=product_ids
+        """
+        Load catalog rows used for validation/pricing under row locks.
+
+        Strategy: lock Product rows (and their categories) in ascending UUID order
+        inside the create transaction so concurrent menu edits cannot change price,
+        name, station, version, or availability between validation and snapshot
+        persist. Gaps in lock order are avoided by sorting IDs before select_for_update.
+        """
+        product_ids = sorted({item.product_id for item in items}, key=str)
+        qs = (
+            Product.objects.select_related("kitchen_station", "category")
+            .select_for_update()
+            .filter(id__in=product_ids)
+            .order_by("id")
         )
         products = {p.id: p for p in qs}
         missing = [str(pid) for pid in product_ids if pid not in products]
@@ -260,12 +271,18 @@ class OrderProcessingService:
                 "One or more products do not exist",
                 details={"product_ids": missing},
             )
+
+        category_ids = sorted({p.category_id for p in products.values()}, key=str)
+        # Re-lock categories in stable order so is_active cannot flip mid-create.
+        locked_categories = {
+            c.id: c
+            for c in MenuCategory.objects.select_for_update()
+            .filter(id__in=category_ids)
+            .order_by("id")
+        }
         for product in products.values():
-            if (
-                not product.is_active
-                or not product.is_available
-                or not product.category.is_active
-            ):
+            category = locked_categories.get(product.category_id) or product.category
+            if not product.is_active or not product.is_available or not category.is_active:
                 raise ValidationDomainError(
                     "Product is not available for ordering",
                     details={"product_id": str(product.id)},
@@ -277,6 +294,17 @@ class OrderProcessingService:
         command: CreateOrderCommand,
         products: dict[UUID, Product],
     ) -> None:
+        # Catalog epoch for the order = max Product.version among locked items.
+        # Client must match exactly: older and newer client versions are rejected.
+        catalog_version = max(int(p.version) for p in products.values())
+        if command.menu_version != catalog_version:
+            raise MenuVersionStaleError(
+                details={
+                    "order_menu_version": command.menu_version,
+                    "catalog_version": catalog_version,
+                }
+            )
+
         for item in command.items:
             if item.quantity < 1:
                 raise ValidationDomainError(
@@ -317,13 +345,12 @@ class OrderProcessingService:
                     }
                 )
 
-            if snap.menu_version != server_version or command.menu_version < server_version:
+            if snap.menu_version != server_version:
                 raise MenuVersionStaleError(
                     details={
                         "item_id": str(item.id),
                         "product_id": str(product.id),
                         "client_menu_version": snap.menu_version,
-                        "order_menu_version": command.menu_version,
                         "server_version": server_version,
                     }
                 )

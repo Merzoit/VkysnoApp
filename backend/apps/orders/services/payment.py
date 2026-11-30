@@ -9,6 +9,7 @@ from django.utils.dateparse import parse_datetime
 
 from apps.core.models import AuditLog
 from apps.orders.exceptions import (
+    IdempotencyConflictError,
     OrderNotFoundError,
     OrderStateError,
     ValidationDomainError,
@@ -20,6 +21,7 @@ from apps.orders.models import (
     PaymentConfirmationSource,
     PaymentStatus,
 )
+from apps.orders.services.idempotency import hash_payment_request
 
 
 class PaymentConfirmationService:
@@ -37,6 +39,13 @@ class PaymentConfirmationService:
         if not payment_method:
             raise ValidationDomainError("payment_method is required")
 
+        request_hash = hash_payment_request(
+            operation_id=operation_id,
+            payment_method=payment_method,
+            payment_reference=payment_reference or "",
+            paid_at=paid_at,
+        )
+
         try:
             with transaction.atomic():
                 try:
@@ -49,17 +58,12 @@ class PaymentConfirmationService:
                     raise OrderNotFoundError() from exc
 
                 if order.payment_operation_id == operation_id:
-                    return self._reload(order.pk)
+                    return self._resolve_idempotent(order, request_hash)
 
                 if order.payment_status == PaymentStatus.PAID:
-                    # Already paid under a different operation — no duplicate side effects.
+                    # Already paid under a different operation — no duplicate side effects,
+                    # do not mutate stored payment audit fields.
                     return self._reload(order.pk)
-
-                if order.cooking_status == "CANCELLED" and order.payment_status == PaymentStatus.UNPAID:
-                    # Allow confirming payment on cancelled unpaid orders? Spec says cancel ≠ refund
-                    # and payment is orthogonal. Confirming unpaid cancelled is odd but allowed
-                    # unless we forbid it. Prefer forbidding only invalid transitions.
-                    pass
 
                 paid_at_value = paid_at or timezone.now()
                 order.payment_status = PaymentStatus.PAID
@@ -69,6 +73,7 @@ class PaymentConfirmationService:
                 order.payment_confirmed_by = user
                 order.payment_confirmation_source = PaymentConfirmationSource.OPERATOR_MANUAL
                 order.payment_operation_id = operation_id
+                order.payment_request_hash = request_hash
                 order.save(
                     update_fields=[
                         "payment_status",
@@ -78,6 +83,7 @@ class PaymentConfirmationService:
                         "payment_confirmed_by",
                         "payment_confirmation_source",
                         "payment_operation_id",
+                        "payment_request_hash",
                         "updated_at",
                     ]
                 )
@@ -113,15 +119,33 @@ class PaymentConfirmationService:
                 return self._reload(order.pk)
         except IntegrityError:
             # Unique payment_operation_id race: another worker confirmed with same op.
-            existing = Order.objects.filter(payment_operation_id=operation_id).first()
-            if existing is not None and existing.id == order_id:
-                return self._reload(existing.pk)
-            if existing is not None:
-                raise OrderStateError(
-                    "payment_operation_id already used for another order",
-                    details={"operation_id": str(operation_id)},
+            with transaction.atomic():
+                existing = (
+                    Order.objects.select_for_update()
+                    .filter(payment_operation_id=operation_id)
+                    .first()
                 )
+                if existing is not None and existing.id == order_id:
+                    return self._resolve_idempotent(existing, request_hash)
+                if existing is not None:
+                    raise OrderStateError(
+                        "payment_operation_id already used for another order",
+                        details={"operation_id": str(operation_id)},
+                    )
+                current = Order.objects.select_for_update().filter(pk=order_id).first()
+                if current is not None and current.payment_status == PaymentStatus.PAID:
+                    return self._reload(current.pk)
             raise
+
+    def _resolve_idempotent(self, order: Order, request_hash: str) -> Order:
+        if order.payment_request_hash and order.payment_request_hash != request_hash:
+            raise IdempotencyConflictError(
+                details={
+                    "order_id": str(order.id),
+                    "payment_operation_id": str(order.payment_operation_id),
+                }
+            )
+        return self._reload(order.pk)
 
     def _reload(self, order_id: UUID) -> Order:
         return (

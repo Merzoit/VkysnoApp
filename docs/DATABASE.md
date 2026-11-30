@@ -206,6 +206,7 @@ server_events, system_settings, audit_logs, loyalty_settings
 | **payment_confirmed_by** | FK users null | |
 | **payment_confirmation_source** | CharField | MVP: `OPERATOR_MANUAL` (пусто пока не подтверждено) |
 | payment_operation_id | UUID unique null | идемпотентность confirm-payment |
+| payment_request_hash | CharField(64) blank | hash нормализованного confirm payload |
 
 Идемпотентность create: `orders.id` + `create_operation_id` + `create_request_hash`.
 

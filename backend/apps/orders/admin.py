@@ -74,6 +74,7 @@ class OrderAdmin(admin.ModelAdmin):
         "payment_confirmed_by",
         "payment_confirmation_source",
         "payment_operation_id",
+        "payment_request_hash",
         "updated_at",
     )
     inlines = [OrderItemInline, OrderEventInline]
