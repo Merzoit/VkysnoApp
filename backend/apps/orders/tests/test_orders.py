@@ -485,6 +485,66 @@ def test_menu_version_current_accepted(operator_client, catalog):
 
 
 @pytest.mark.django_db
+def test_confirm_payment_legacy_empty_hash_is_conflict(operator_client, catalog):
+    """PAID orders with operation_id but empty payment_request_hash cannot replay safely."""
+    product = catalog["product"]
+    created = operator_client.post(
+        "/api/v1/orders/", _create_payload(product), format="json"
+    ).json()
+    op = uuid.uuid4()
+    order = Order.objects.get(pk=created["id"])
+    order.payment_status = PaymentStatus.PAID
+    order.payment_method = "CASH_EXTERNAL"
+    order.payment_reference = "legacy-ref"
+    order.payment_operation_id = op
+    order.payment_request_hash = ""
+    order.payment_confirmation_source = "OPERATOR_MANUAL"
+    order.payment_confirmed_by = operator_client.user
+    order.save(
+        update_fields=[
+            "payment_status",
+            "payment_method",
+            "payment_reference",
+            "payment_operation_id",
+            "payment_request_hash",
+            "payment_confirmation_source",
+            "payment_confirmed_by",
+            "updated_at",
+        ]
+    )
+    events_before = OrderEvent.objects.filter(order_id=order.id).count()
+    audits_before = AuditLog.objects.filter(
+        action="PAYMENT_CONFIRMED", entity_id=str(order.id)
+    ).count()
+
+    response = operator_client.post(
+        f"/api/v1/orders/{order.id}/confirm-payment/",
+        {
+            "operation_id": str(op),
+            "payment_method": "CASH_EXTERNAL",
+            "payment_reference": "legacy-ref",
+        },
+        format="json",
+    )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+    order.refresh_from_db()
+    assert order.payment_status == PaymentStatus.PAID
+    assert order.payment_method == "CASH_EXTERNAL"
+    assert order.payment_reference == "legacy-ref"
+    assert order.payment_operation_id == op
+    assert order.payment_request_hash == ""
+    assert OrderEvent.objects.filter(order_id=order.id).count() == events_before
+    assert (
+        AuditLog.objects.filter(
+            action="PAYMENT_CONFIRMED", entity_id=str(order.id)
+        ).count()
+        == audits_before
+    )
+
+
+@pytest.mark.django_db
 def test_confirm_payment_idempotency_conflict_changed_method(operator_client, catalog):
     product = catalog["product"]
     created = operator_client.post(

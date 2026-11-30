@@ -274,8 +274,8 @@ Offline redeem → клиент **не** ставит заказ с бонуса
 
 - JWT OPERATOR/ADMIN + active device.  
 - Unique `payment_operation_id` + `payment_request_hash` (operation_id, method, reference, paid_at).  
-- Replay того же op с тем же hash → существующий результат без дублей event/audit.  
-- Replay того же op с другим payload → `409 IDEMPOTENCY_CONFLICT`.  
+- Replay того же op с тем же непустым hash → существующий результат без дублей event/audit.  
+- Replay того же op с другим payload **или** с пустым stored hash (legacy) → `409 IDEMPOTENCY_CONFLICT` без изменения payment fields/events/audit.  
 - Уже `PAID` с другим op → 200 с исходными payment fields, без новых event/AuditLog.  
 - Атомарно: `payment_status=PAID`, audit fields, `AuditLog`, `PAYMENT_CONFIRMED`.
 

@@ -138,11 +138,15 @@ class PaymentConfirmationService:
             raise
 
     def _resolve_idempotent(self, order: Order, request_hash: str) -> Order:
-        if order.payment_request_hash and order.payment_request_hash != request_hash:
+        # Legacy PAID rows may have payment_operation_id but empty payment_request_hash
+        # (migration 0002 default ""). Those cannot be verified as identical replays.
+        stored_hash = order.payment_request_hash or ""
+        if not stored_hash or stored_hash != request_hash:
             raise IdempotencyConflictError(
                 details={
                     "order_id": str(order.id),
                     "payment_operation_id": str(order.payment_operation_id),
+                    "reason": "missing_or_mismatched_payment_request_hash",
                 }
             )
         return self._reload(order.pk)
