@@ -855,7 +855,7 @@ Backend models per-station work as `KitchenTask`. Kitchen HTTP list/status are t
    - если в кеше **несколько** KitchenTask на один OrderItem (HOT+COLD) — legacy **не** атрибутируется;
    - на одностанционном kitchen-устройстве REST кеширует только свою станцию → bind однозначен.
 
-Legacy HTTP identity (7.0.1.2): явный JSON `task_id` обязателен для task-lookup; `id` без `task_id` не считается явным task id. Неизвестный / чужой `task_id` или station mismatch → CONFLICT; fallback `orderItemId+station` только без явного `task_id`.
+Legacy HTTP identity (7.0.1.2 / 7.0.1.3): явный JSON `task_id` обязателен для task-lookup; `id` без `task_id` не считается явным task id. Неизвестный / чужой `task_id` или station mismatch → CONFLICT. Без явного `task_id`: если локальные задачи OrderItem есть, но ни одна не на `kitchen_station_code` ответа → CONFLICT (в т.ч. при HOT+COLD в кеше); пустой кеш → не station mismatch. Fallback `orderItemId+station` только без явного `task_id` и при совпадении станции.
 
 Enqueue новой READY после unfinished legacy PREPARING → `dependsOnOperationId = legacy.operationId`.  
 После confirm legacy tip `localDesiredStatus` пересчитывается по **всем** unfinished ops задачи (legacy + task), не по `claimed.entityId` alone.

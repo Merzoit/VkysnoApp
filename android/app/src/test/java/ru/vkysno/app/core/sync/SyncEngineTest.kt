@@ -926,6 +926,39 @@ class SyncEngineTest {
     }
 
     @Test
+    fun legacyResponse_stationMismatch_withMultipleLocalTasks_conflict() = runBlocking {
+        seedKitchenDevice("HOT")
+        insertKitchenCache(taskId = "task-hot", orderItemId = "oi-multi", station = "HOT")
+        insertKitchenCache(taskId = "task-cold", orderItemId = "oi-multi", station = "COLD")
+        insertOutbox(
+            type = OutboxOperationType.KITCHEN_ITEM_STATUS,
+            payload = kitchenPayload("op-legacy"),
+            id = "op-legacy",
+            entityId = "oi-multi",
+            targetKind = OutboxTargetKind.LEGACY_ITEM,
+        )
+        coEvery { api.updateKitchenItemStatus(any(), any()) } returns Response.success(
+            kitchenTaskDto(
+                taskId = "ignored-id",
+                orderItemId = "oi-multi",
+                status = "PREPARING",
+                station = "GRILL",
+                includeExplicitTaskId = false,
+            ),
+        )
+
+        engine.flush()
+
+        val op = db.outboxDao().getById("op-legacy")!!
+        assertEquals(OutboxStatus.CONFLICT, op.status)
+        assertTrue(op.lastError!!.contains("KITCHEN_LEGACY_STATION_MISMATCH"))
+        assertEquals("NEW", db.kitchenItemDao().getById("task-hot")!!.serverStatus)
+        assertEquals("NEW", db.kitchenItemDao().getById("task-cold")!!.serverStatus)
+        assertEquals("PREPARING", db.kitchenItemDao().getById("task-hot")!!.localDesiredStatus)
+        assertEquals("PREPARING", db.kitchenItemDao().getById("task-cold")!!.localDesiredStatus)
+    }
+
+    @Test
     fun legacyResponse_orderItemMismatch_notConfirmed() = runBlocking {
         seedKitchenDevice("HOT")
         insertKitchenCache(taskId = "task-hot", orderItemId = "oi-1", station = "HOT")

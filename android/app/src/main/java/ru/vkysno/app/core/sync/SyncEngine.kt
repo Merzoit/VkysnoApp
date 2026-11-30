@@ -229,21 +229,19 @@ class SyncEngine @Inject constructor(
                         )
                     }
                 } else {
-                    // No explicit task_id: station contradiction vs unambiguous local row.
+                    // No explicit task_id: if locals exist for this OrderItem but none
+                    // match responseStation → CONFLICT (works for 1 or N local tasks).
+                    // Empty local cache → leave to mirror-missing path (not station mismatch).
                     val responseStation = dto.kitchenStationCode?.takeIf { it.isNotBlank() }
                     if (responseStation != null) {
-                        val byStation = kitchenItemDao.getByOrderItemIdAndStation(
-                            claimed.entityId,
-                            responseStation,
-                        )
-                        val singles = kitchenItemDao.getByOrderItemId(claimed.entityId)
-                        if (byStation == null && singles.size == 1 &&
-                            singles.single().stationCode.isNotBlank() &&
-                            singles.single().stationCode != responseStation
+                        val locals = kitchenItemDao.getByOrderItemId(claimed.entityId)
+                        if (locals.isNotEmpty() &&
+                            locals.none { it.stationCode == responseStation }
                         ) {
                             return OutboxSendDisposition.Conflict(
                                 lastError = "KITCHEN_LEGACY_STATION_MISMATCH: " +
-                                    "response=$responseStation local=${singles.single().stationCode}",
+                                    "response=$responseStation " +
+                                    "localStations=${locals.map { it.stationCode }}",
                                 serverResultJson = disposition.serverResultJson,
                             )
                         }
