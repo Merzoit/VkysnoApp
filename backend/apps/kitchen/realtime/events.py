@@ -10,7 +10,11 @@ TYPE_ITEMS_CREATED: Final = "kitchen.items.created"
 TYPE_ITEM_STATUS_CHANGED: Final = "kitchen.item.status_changed"
 
 MAX_INCOMING_BYTES: Final = 4096
-PING_MIN_INTERVAL_SECONDS: Final = 1.0
+# Per-connection incoming message rate limit (all message types).
+INCOMING_RATE_LIMIT_COUNT: Final = 10
+INCOMING_RATE_WINDOW_SECONDS: Final = 1.0
+# After this many consecutive rate-limit hits, close the socket to avoid error floods.
+INCOMING_RATE_LIMIT_CLOSE_AFTER: Final = 5
 
 
 def station_group_name(station_id) -> str:

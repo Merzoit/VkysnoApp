@@ -63,6 +63,9 @@ class DeviceTokenWebsocketMiddleware(BaseMiddleware):
             return None
         if device.kitchen_station_id is None:
             return None
+        station = device.kitchen_station
+        if station is None or not station.is_active:
+            return None
         role = device.role
         if role is None or role.code != RoleCode.KITCHEN:
             return None

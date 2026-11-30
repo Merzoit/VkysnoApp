@@ -7,8 +7,10 @@ import time
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 
 from apps.kitchen.realtime.events import (
+    INCOMING_RATE_LIMIT_CLOSE_AFTER,
+    INCOMING_RATE_LIMIT_COUNT,
+    INCOMING_RATE_WINDOW_SECONDS,
     MAX_INCOMING_BYTES,
-    PING_MIN_INTERVAL_SECONDS,
     TYPE_CONNECTION_READY,
     TYPE_ERROR,
     TYPE_PING,
@@ -25,7 +27,8 @@ class KitchenStationConsumer(AsyncJsonWebsocketConsumer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.group_name: str | None = None
-        self._last_ping_at: float = 0.0
+        self._incoming_timestamps: list[float] = []
+        self._consecutive_rate_limits: int = 0
 
     async def connect(self):
         device = self.scope.get("device")
@@ -55,6 +58,8 @@ class KitchenStationConsumer(AsyncJsonWebsocketConsumer):
                 logger.exception("group_discard_failed")
 
     async def receive(self, text_data=None, bytes_data=None, **kwargs):
+        if not await self._allow_incoming():
+            return
         if bytes_data is not None:
             await self._send_error("binary_not_supported")
             return
@@ -76,11 +81,6 @@ class KitchenStationConsumer(AsyncJsonWebsocketConsumer):
     async def receive_json(self, content, **kwargs):
         msg_type = content.get("type")
         if msg_type == TYPE_PING:
-            now = time.monotonic()
-            if now - self._last_ping_at < PING_MIN_INTERVAL_SECONDS:
-                await self._send_error("rate_limited")
-                return
-            self._last_ping_at = now
             await self.send_json({"type": TYPE_PONG})
             return
         await self._send_error("unknown_message_type")
@@ -89,6 +89,23 @@ class KitchenStationConsumer(AsyncJsonWebsocketConsumer):
         message = event.get("message")
         if isinstance(message, dict):
             await self.send_json(message)
+
+    async def _allow_incoming(self) -> bool:
+        """Per-connection sliding window rate limit for all inbound frames."""
+        now = time.monotonic()
+        window_start = now - INCOMING_RATE_WINDOW_SECONDS
+        self._incoming_timestamps = [t for t in self._incoming_timestamps if t >= window_start]
+        if len(self._incoming_timestamps) >= INCOMING_RATE_LIMIT_COUNT:
+            self._consecutive_rate_limits += 1
+            if self._consecutive_rate_limits >= INCOMING_RATE_LIMIT_CLOSE_AFTER:
+                logger.info("websocket_rate_limit_close")
+                await self.close(code=4429)
+                return False
+            await self._send_error("rate_limited")
+            return False
+        self._incoming_timestamps.append(now)
+        self._consecutive_rate_limits = 0
+        return True
 
     async def _send_error(self, code: str):
         await self.send_json({"type": TYPE_ERROR, "data": {"code": code}})

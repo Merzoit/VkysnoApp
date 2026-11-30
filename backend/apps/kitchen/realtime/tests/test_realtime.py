@@ -383,6 +383,148 @@ def test_redis_failure_does_not_break_create(catalog, stations):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_get_channel_layer_exception_does_not_break_business(catalog, stations):
+    role_k, _ = Role.objects.get_or_create(code=RoleCode.KITCHEN, defaults={"name": "Kitchen"})
+    kit_user = User.objects.create_user(username="kit-ch", password="x", role=role_k)
+    kit_device = _kitchen_device(stations, token="kit-ch")
+
+    with patch(
+        "apps.kitchen.realtime.publisher.get_channel_layer",
+        side_effect=RuntimeError("channel layer boom"),
+    ):
+        order = _create_order(catalog, products=[catalog["hot"]])
+        assert order.id is not None
+        item = OrderItem.objects.get(order=order)
+        updated = KitchenStatusService().update_status(
+            item.id,
+            status=OrderItemStatus.PREPARING,
+            operation_id=uuid.uuid4(),
+            user=kit_user,
+            device=kit_device,
+        )
+        assert updated.status == OrderItemStatus.PREPARING
+
+        # on_commit callback path must swallow get_channel_layer failures.
+        raised = False
+        try:
+            KitchenRealtimePublisher()._safe_group_send(
+                station_group_name(stations["HOT"].id),
+                {"type": TYPE_ITEM_STATUS_CHANGED, "data": {}},
+            )
+        except Exception:  # noqa: BLE001
+            raised = True
+        assert raised is False
+
+
+@pytest.mark.django_db(transaction=True)
+def test_websocket_rejects_inactive_station(stations):
+    device = _kitchen_device(stations)
+    stations["HOT"].is_active = False
+    stations["HOT"].save(update_fields=["is_active"])
+
+    async def scenario():
+        communicator, connected = await _connect(device)
+        assert connected is False
+        await communicator.disconnect()
+
+    _run(scenario())
+
+
+@pytest.mark.django_db(transaction=True)
+def test_status_event_skipped_for_inactive_station(catalog, stations):
+    layer = get_channel_layer()
+    hot_ch = async_to_sync(layer.new_channel)()
+    async_to_sync(layer.group_add)(station_group_name(stations["HOT"].id), hot_ch)
+
+    order = _create_order(catalog, products=[catalog["hot"]])
+    async_to_sync(layer.receive)(hot_ch)  # created
+
+    item = OrderItem.objects.select_related("kitchen_station").get(order=order)
+    stations["HOT"].is_active = False
+    stations["HOT"].save(update_fields=["is_active"])
+    item.kitchen_station.refresh_from_db()
+
+    role_k, _ = Role.objects.get_or_create(code=RoleCode.KITCHEN, defaults={"name": "Kitchen"})
+    kit_user = User.objects.create_user(username="kit-inact", password="x", role=role_k)
+    kit_device = _kitchen_device(stations, token="kit-inact")
+
+    KitchenStatusService().update_status(
+        item.id,
+        status=OrderItemStatus.PREPARING,
+        operation_id=uuid.uuid4(),
+        user=kit_user,
+        device=kit_device,
+    )
+    item.refresh_from_db()
+    assert item.status == OrderItemStatus.PREPARING
+
+    async def no_message():
+        try:
+            await asyncio.wait_for(layer.receive(hot_ch), timeout=0.3)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    assert _run(no_message()) is False
+
+
+@pytest.mark.django_db(transaction=True)
+def test_incoming_rate_limit_ping_and_unknown(stations):
+    from apps.kitchen.realtime import events as rt_events
+
+    device = _kitchen_device(stations)
+
+    async def scenario():
+        communicator, connected = await _connect(device)
+        assert connected
+        await communicator.receive_json_from()  # ready
+
+        # Within limit: pings succeed.
+        for _ in range(rt_events.INCOMING_RATE_LIMIT_COUNT - 1):
+            await communicator.send_json_to({"type": "ping"})
+            pong = await communicator.receive_json_from()
+            assert pong["type"] == TYPE_PONG
+
+        # Fill the window then trip rate limit.
+        await communicator.send_json_to({"type": "ping"})
+        await communicator.receive_json_from()  # either pong or may already be at limit
+        # Force remaining slots then exceed.
+        for _ in range(rt_events.INCOMING_RATE_LIMIT_COUNT + 2):
+            await communicator.send_json_to({"type": "ping"})
+            msg = await communicator.receive_json_from()
+            if msg.get("type") == TYPE_ERROR:
+                assert msg["data"]["code"] == "rate_limited"
+                break
+        else:
+            raise AssertionError("expected rate_limited error for ping flood")
+
+        await communicator.disconnect()
+
+        # Fresh connection: unknown-message flood also rate-limits.
+        communicator2, connected2 = await _connect(device)
+        assert connected2
+        await communicator2.receive_json_from()
+        saw_limit = False
+        for _ in range(rt_events.INCOMING_RATE_LIMIT_COUNT + 3):
+            await communicator2.send_json_to({"type": "nope"})
+            msg = await communicator2.receive_json_from()
+            if msg.get("type") == TYPE_ERROR and msg["data"]["code"] == "rate_limited":
+                saw_limit = True
+                break
+            assert msg["data"]["code"] == "unknown_message_type"
+        assert saw_limit
+
+        # After waiting for window, normal ping works again.
+        await asyncio.sleep(rt_events.INCOMING_RATE_WINDOW_SECONDS + 0.05)
+        await communicator2.send_json_to({"type": "ping"})
+        pong = await communicator2.receive_json_from()
+        assert pong["type"] == TYPE_PONG
+        await communicator2.disconnect()
+
+    _run(scenario())
+
+
+@pytest.mark.django_db(transaction=True)
 def test_websocket_receives_status_event(catalog, stations):
     from channels.db import database_sync_to_async
 

@@ -93,18 +93,38 @@ class KitchenRealtimePublisher:
         transaction.on_commit(_send)
 
     def schedule_item_status_changed(self, *, order, item) -> None:
+        from apps.kitchen.models import KitchenStation
+
         station = getattr(item, "kitchen_station", None)
         station_id = getattr(station, "id", None) or getattr(item, "kitchen_station_id", None)
-        if station_id is None:
-            from apps.kitchen.models import KitchenStation
 
+        if station is not None:
+            if not station.is_active:
+                logger.warning(
+                    "skip_status_event inactive_station item_id=%s station_id=%s",
+                    item.id,
+                    station.id,
+                )
+                return
+            station_id = station.id
+        elif station_id is not None:
+            active = KitchenStation.objects.filter(id=station_id, is_active=True).exists()
+            if not active:
+                logger.warning(
+                    "skip_status_event inactive_station item_id=%s station_id=%s",
+                    item.id,
+                    station_id,
+                )
+                return
+        else:
             station_obj = KitchenStation.objects.filter(
                 code=item.kitchen_station_snapshot_code, is_active=True
             ).first()
             if station_obj is None:
                 logger.warning(
-                    "skip_status_event missing_station item_id=%s",
+                    "skip_status_event missing_or_inactive_station item_id=%s code=%s",
                     item.id,
+                    item.kitchen_station_snapshot_code,
                 )
                 return
             station_id = station_obj.id
@@ -124,11 +144,16 @@ class KitchenRealtimePublisher:
         transaction.on_commit(lambda: self._safe_group_send(group, message))
 
     def _safe_group_send(self, group: str, message: dict) -> None:
-        channel_layer = get_channel_layer()
-        if channel_layer is None:
-            logger.error("channel_layer_unavailable group=%s type=%s", group, message.get("type"))
-            return
+        """Best-effort publish; never raise into on_commit callers."""
         try:
+            channel_layer = get_channel_layer()
+            if channel_layer is None:
+                logger.error(
+                    "channel_layer_unavailable group=%s type=%s",
+                    group,
+                    message.get("type"),
+                )
+                return
             async_to_sync(channel_layer.group_send)(
                 group,
                 {"type": "kitchen.event", "message": message},
