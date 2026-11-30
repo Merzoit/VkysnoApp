@@ -6,6 +6,7 @@ __pycache__/
 .Python
 venv/
 .venv/
+.env/
 env/
 ENV/
 *.egg-info/
@@ -28,6 +29,7 @@ htmlcov/
 .env.local
 *.pem
 secrets/
+backend/staticfiles/
 
 # IDE / OS
 .idea/

@@ -6,27 +6,55 @@
 
 | Слой | Технологии |
 |------|------------|
-| Backend | Python, Django, Django REST Framework, Django Channels |
-| DB | PostgreSQL (+ Redis при необходимости для WS) |
-| Android | Kotlin, Jetpack Compose, Room, SyncManager |
-| Deploy | Mini PC, Docker Compose, локальная LAN |
+| Backend | Python 3.12, Django, DRF, Django Channels |
+| DB / broker | PostgreSQL 16, Redis 7 |
+| Android | Kotlin, Jetpack Compose, Room (этап 2+) |
+| Deploy | Docker Compose на Mini PC / LAN |
 
-## MVP (первая версия)
+## Текущий статус
 
-**Четыре планшета:** OPERATOR · HOT KITCHEN · COLD KITCHEN · GRILL  
-
-**Источник заказов:** только `INTERNAL_OPERATOR` (создание оператором вручную).
-
-Включено: меню, заказы, кухня, offline sync, статус оплаты с аудитом, скидки/акции, бонусы/QR, backup.
-
-**Не входит в MVP:** интеграция с внешней БД (`EXTERNAL_DATABASE`), кассы (`SELF_SERVICE_KIOSK`), import API.
-
-## Текущий статус разработки
-
-Архитектурная документация и спецификация.  
-Исходный код Backend/Android **ещё не реализуется** — ожидается подтверждение плана.
+**Этап 0–1 (в работе / готов к проверке):** фундамент Backend — Docker, PostgreSQL, Redis, Channels, пользователи/роли, devices + pairing, health API, тесты.
 
 Спецификация: `PROJECT_SPEC.md` **v2.2**
+
+## Быстрый старт Backend
+
+```bash
+# 1. Переменные окружения
+cp .env.example .env
+
+# 2. Сборка и запуск
+docker compose up --build -d
+
+# 3. Проверка
+curl http://localhost:8000/api/health/
+
+# 4. Суперпользователь (роль ADMIN подставится автоматически)
+docker compose exec web python manage.py createsuperuser
+
+# 5. Тесты
+docker compose exec web pytest
+```
+
+Сервисы: `web` (ASGI/uvicorn) · `db` (Postgres) · `redis` (Channels).
+
+Данные Postgres и Redis сохраняются в Docker volumes.
+
+### Полезные URL
+
+| URL | Описание |
+|-----|----------|
+| `GET /api/health/` | БД + Redis |
+| `POST /api/v1/auth/login/` | JWT |
+| `POST /api/v1/devices/pairing-codes/` | ADMIN — код привязки |
+| `POST /api/v1/devices/pair/` | Регистрация планшета |
+| `/admin/` | Django admin |
+
+## MVP
+
+**Планшеты:** OPERATOR · HOT · COLD · GRILL (четыре отдельных устройства).  
+**Заказы:** только `INTERNAL_OPERATOR`.  
+**Не в MVP:** EXTERNAL_DATABASE, Kiosk.
 
 ## Документация
 
@@ -34,44 +62,46 @@
 |------|------------|
 | [PROJECT_SPEC.md](PROJECT_SPEC.md) | ТЗ |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Архитектура |
-| [docs/DATABASE.md](docs/DATABASE.md) | Схема БД MVP |
-| [docs/API.md](docs/API.md) | HTTP/WS API, pairing |
-| [docs/SYNC.md](docs/SYNC.md) | Offline-first, бонусы, цены |
-| [docs/ORDER_PROCESSING.md](docs/ORDER_PROCESSING.md) | Жизненный цикл заказа |
-| [docs/SECURITY.md](docs/SECURITY.md) | Auth, pairing, аудит, backup |
-| [docs/DEVELOPMENT_PLAN.md](docs/DEVELOPMENT_PLAN.md) | Этапы MVP и backlog |
+| [docs/DATABASE.md](docs/DATABASE.md) | Схема БД |
+| [docs/API.md](docs/API.md) | API |
+| [docs/SYNC.md](docs/SYNC.md) | Offline-first |
+| [docs/ORDER_PROCESSING.md](docs/ORDER_PROCESSING.md) | Заказы |
+| [docs/SECURITY.md](docs/SECURITY.md) | Безопасность |
+| [docs/DEVELOPMENT_PLAN.md](docs/DEVELOPMENT_PLAN.md) | План |
 
-## Требования к запуску (после реализации)
-
-- Mini PC: Docker, PostgreSQL, Redis, Django на постоянном LAN IP (пример `http://192.168.1.10:8000`)
-- Android-планшеты в той же Wi‑Fi
-- Регистрация устройств через pairing code (ADMIN)
-- Интернет **не** обязателен
-
-Скрипты `scripts/backup.sh` / `restore.sh` — на этапе инфраструктуры.
-
-## Целевая структура репозитория
+## Структура репозитория
 
 ```text
 VkysnoApp/
 ├── PROJECT_SPEC.md
 ├── README.md
-├── docker-compose.yml      # этап 0
-├── backend/                # этап 0+
-├── android/                # этап 2+
+├── docker-compose.yml
+├── .env.example
+├── backend/
+│   ├── config/          # Django settings, ASGI
+│   ├── apps/
+│   │   ├── core/
+│   │   ├── accounts/
+│   │   ├── devices/
+│   │   ├── kitchen/     # станции HOT/COLD/GRILL
+│   │   ├── menu/        # каркас
+│   │   ├── orders/      # каркас
+│   │   ├── payments/    # каркас
+│   │   ├── loyalty/     # каркас
+│   │   └── sync/        # каркас
+│   ├── manage.py
+│   ├── Dockerfile
+│   └── requirements.txt
 ├── docs/
-└── scripts/
+└── android/             # этап 2+
 ```
-
-Сейчас: спецификация + docs.
 
 ## Принципы
 
-1. Offline-first (с запретом offline-списания бонусов).  
-2. Единый OrderProcessingService.  
-3. Снимки цен и событийная модель заказа.  
-4. Pairing + раздельные User JWT / Device Token.  
-5. Будущие источники — адаптеры, без переписывания ядра.
+1. Offline-first (без offline-списания бонусов).  
+2. Единый OrderProcessingService (следующие этапы).  
+3. Pairing + User JWT / Device Token.  
+4. Секреты только в `.env` (не в Git).
 
 ## Репозиторий
 
