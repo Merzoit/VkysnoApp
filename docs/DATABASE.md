@@ -120,11 +120,43 @@ server_events, system_settings, audit_logs, loyalty_settings
 
 ---
 
-## 5. Меню
+## 5. Меню (реализовано в `apps.menu`)
 
-`kitchen_stations` (сид HOT, COLD, GRILL), `categories`, `products`, `product_availability` — без изменений по смыслу спеки.
+`kitchen_stations` — существующая модель (сид HOT, COLD, GRILL).
 
-Продукты из заказов физически не удаляются.
+### `menu_menucategory` (`MenuCategory`)
+
+| Поле | Тип |
+|------|-----|
+| id | UUID PK |
+| name | CharField |
+| description | Text blank |
+| image_url | URL blank |
+| sort_order | PositiveInt |
+| is_active | bool |
+| version | PositiveInt |
+| created_at / updated_at | datetime |
+
+### `menu_product` (`Product`)
+
+| Поле | Тип |
+|------|-----|
+| id | UUID PK |
+| category | FK → MenuCategory |
+| name | CharField |
+| description | Text blank |
+| **price** | PositiveInt — **копейки** (не float, не Decimal) |
+| image_url | URL blank |
+| kitchen_station | FK → KitchenStation |
+| prep_time_minutes | PositiveInt null |
+| sort_order | PositiveInt |
+| is_active | bool |
+| is_available | bool — временная недоступность (стоп-лист на уровне поля) |
+| version | PositiveInt |
+| created_at / updated_at | datetime |
+
+Отдельная таблица `product_availability` — **после** menu foundation (расширение без смены PK/связей).  
+Продукты из заказов физически не удаляются (enforce на этапе заказов).
 
 ---
 

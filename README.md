@@ -13,7 +13,8 @@
 
 ## Текущий статус
 
-**Этап 0–1 + hardening:** фундамент Backend — Docker, PostgreSQL, Redis, Channels, пользователи/роли, devices + pairing (atomic + throttle), health API, тесты.
+**Этап 2 (menu foundation):** категории и блюда, привязка к KitchenStation, Django Admin, read-only menu API.  
+Ранее: этап 0–1 + hardening (auth, devices/pairing, health).
 
 Спецификация: `PROJECT_SPEC.md` **v2.2**
 
@@ -53,7 +54,13 @@ API (`web`) слушает `0.0.0.0:8000` — доступен планшета�
 | `POST /api/v1/auth/login/` | JWT |
 | `POST /api/v1/devices/pairing-codes/` | ADMIN — код привязки |
 | `POST /api/v1/devices/pair/` | Регистрация планшета |
-| `/admin/` | Django admin |
+| `GET /api/v1/menu/` | Меню (категории + блюда) |
+| `GET /api/v1/menu/categories/` | Активные категории |
+| `GET /api/v1/menu/products/` | Доступные блюда (`?category=`) |
+| `GET /api/v1/menu/stations/` | Кухонные направления |
+| `/admin/` | Django admin (в т.ч. меню) |
+
+Цены блюд в API — **целые копейки** (например `35000` = 350.00 ₽).
 
 ## MVP
 

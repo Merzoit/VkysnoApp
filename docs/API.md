@@ -117,20 +117,62 @@ X-Device-Token: <device_token>
 
 ---
 
-## 4. Menu
+## 4. Menu (foundation — read-only API)
 
-| Method | Path | Роль |
-|--------|------|------|
-| GET | `/menu/` | OPERATOR; KITCHEN read |
-| GET/POST | `/menu/categories/` | OPERATOR |
-| PATCH | `/menu/categories/{id}/` | OPERATOR |
-| GET/POST | `/menu/products/` | OPERATOR |
-| PATCH | `/menu/products/{id}/` | OPERATOR |
-| GET | `/menu/stations/` | auth device |
-| POST | `/menu/stations/` | OPERATOR/ADMIN |
-| PUT | `/menu/products/{id}/availability/` | OPERATOR |
+Доступ: User JWT **или** валидный Device Token (`X-Device-Id` + `X-Device-Token`).  
+Управление каталогом на этом этапе — через Django Admin. Write REST (POST/PATCH) — на следующих этапах.
 
-Инкремент: `?since_version=`. События `MENU_*`.
+| Method | Path | Описание |
+|--------|------|----------|
+| GET | `/menu/` | Снимок: активные категории + вложенные активные и доступные блюда |
+| GET | `/menu/categories/` | Список активных категорий (по `sort_order`) |
+| GET | `/menu/products/` | Активные и доступные блюда; `?category=<uuid>` |
+| GET | `/menu/stations/` | Активные кухонные направления |
+
+### Правила видимости в GET-меню
+
+- Категория: только `is_active=true`.
+- Блюдо: только `is_active=true` **и** `is_available=true`.
+- Сортировка: `sort_order`, затем `name`.
+- `price` — целое число в **минимальных денежных единицах** (копейки), не float.
+
+### Пример `GET /api/v1/menu/`
+
+```json
+{
+  "categories": [
+    {
+      "id": "…",
+      "name": "Супы",
+      "description": "",
+      "image_url": "",
+      "sort_order": 1,
+      "is_active": true,
+      "version": 1,
+      "updated_at": "2026-11-30T12:00:00Z",
+      "products": [
+        {
+          "id": "…",
+          "category_id": "…",
+          "name": "Борщ",
+          "description": "",
+          "price": 35000,
+          "image_url": "",
+          "kitchen_station_code": "HOT",
+          "prep_time_minutes": 15,
+          "sort_order": 1,
+          "is_active": true,
+          "is_available": true,
+          "version": 1,
+          "updated_at": "2026-11-30T12:00:00Z"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Позже: write API оператора, `since_version`, события `MENU_*`, отдельная таблица стоп-листа.
 
 ---
 
