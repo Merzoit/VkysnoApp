@@ -82,7 +82,8 @@ OrderProcessing + Pricing (base), snapshots + menu_version, payment confirm + au
 
 ### Этап 5 — Кухня (5–7 д)
 
-Три отдельных UI/устройства HOT/COLD/GRILL, статусы, звук, WS.  
+**4.1 Kitchen API foundation (backend):** list/detail/status по станции устройства, state machine, пересчёт cooking_status.  
+Далее: Android UI HOT/COLD/GRILL, звук, WS.  
 **Зависит от:** этап 4.
 
 ### Этап 6 — Offline-first (5–8 д)

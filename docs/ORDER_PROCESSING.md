@@ -134,11 +134,18 @@ DRAFT (local)
 
 ## 10. Статусы
 
-**Item:** NEW → ACCEPTED → PREPARING → READY | CANCELLED  
+**Item (kitchen foundation):**  
 
-**Order cooking:** из агрегации items + ORDER_COMPLETED / ORDER_CANCELLED (см. DATABASE.md).
+```text
+NEW → PREPARING | CANCELLED
+PREPARING → READY | CANCELLED
+```
 
-Изменения состава после кухни — только `ITEM_ADDED` / `ITEM_CANCELLED` / `ITEM_QUANTITY_CHANGED` с уведомлениями.
+**Order cooking (aggregate):** NEW · IN_PROGRESS · READY · CANCELLED — см. `API.md` §9 / `KitchenStatusService.recompute_cooking_status`.
+
+Kitchen API: станция только с device; чужие позиции → 404; `ITEM_STATUS_CHANGED` + idempotent `operation_id`.
+
+Изменения состава после кухни (`ITEM_ADDED` / quantity) — следующие этапы.
 
 ---
 

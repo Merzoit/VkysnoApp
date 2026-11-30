@@ -13,8 +13,8 @@
 
 ## Текущий статус
 
-**Orders foundation:** внутренние заказы (`INTERNAL_OPERATOR`), server-authoritative pricing, confirm-payment + audit, cancel.  
-Ранее: menu foundation, этап 0–1 + hardening (auth, devices/pairing, health).
+**Kitchen API foundation:** позиции по станции HOT/COLD/GRILL, статусы приготовления, пересчёт cooking_status.  
+Ранее: Orders foundation, menu foundation, этап 0–1 + hardening.
 
 Спецификация: `PROJECT_SPEC.md` **v2.2**
 
@@ -62,6 +62,9 @@ API (`web`) слушает `0.0.0.0:8000` — доступен планшета�
 | `GET /api/v1/orders/{id}/` | Детали заказа |
 | `POST /api/v1/orders/{id}/cancel/` | Отмена (не refund) |
 | `POST /api/v1/orders/{id}/confirm-payment/` | Подтверждение оплаты |
+| `GET /api/v1/kitchen/orders/` | Позиции станции устройства (KITCHEN) |
+| `GET /api/v1/kitchen/items/{id}/` | Детали позиции |
+| `POST /api/v1/kitchen/items/{id}/status/` | Смена статуса позиции |
 | `/admin/` | Django admin (меню, заказы, audit) |
 
 Цены и суммы заказов в API — **целые копейки** (например `35000` = 350.00 ₽).

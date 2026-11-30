@@ -18,11 +18,15 @@ class PaymentStatus(models.TextChoices):
 
 class CookingStatus(models.TextChoices):
     NEW = "NEW", "New"
+    IN_PROGRESS = "IN_PROGRESS", "In progress"
+    READY = "READY", "Ready"
     CANCELLED = "CANCELLED", "Cancelled"
 
 
 class OrderItemStatus(models.TextChoices):
     NEW = "NEW", "New"
+    PREPARING = "PREPARING", "Preparing"
+    READY = "READY", "Ready"
     CANCELLED = "CANCELLED", "Cancelled"
 
 
@@ -34,6 +38,7 @@ class OrderEventType(models.TextChoices):
     ORDER_CREATED = "ORDER_CREATED", "Order created"
     ORDER_CANCELLED = "ORDER_CANCELLED", "Order cancelled"
     PAYMENT_CONFIRMED = "PAYMENT_CONFIRMED", "Payment confirmed"
+    ITEM_STATUS_CHANGED = "ITEM_STATUS_CHANGED", "Item status changed"
 
 
 class Order(models.Model):
@@ -156,6 +161,8 @@ class OrderEvent(models.Model):
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="events")
     event_type = models.CharField(max_length=64, choices=OrderEventType.choices, db_index=True)
     payload = models.JSONField(default=dict, blank=True)
+    operation_id = models.UUIDField(null=True, blank=True, unique=True, db_index=True)
+    request_hash = models.CharField(max_length=64, blank=True, default="")
     actor_user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,

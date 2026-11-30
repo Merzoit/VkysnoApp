@@ -299,15 +299,40 @@ Offline redeem → клиент **не** ставит заказ с бонуса
 
 ---
 
-## 9. Kitchen
+## 9. Kitchen (foundation)
 
-| Method | Path |
-|--------|------|
-| GET | `/kitchen/orders/` |
-| GET | `/kitchen/orders/history/` |
-| POST | `/kitchen/items/{id}/status/` |
+**Auth:** JWT роль **только** `KITCHEN` + Device Token активного kitchen-устройства с назначенной `KitchenStation`.  
+OPERATOR/ADMIN → 403. Станция берётся только из `request.device`, не из query/body.
 
-Только своя station; state machine; idempotent `operation_id`.
+| Method | Path | Описание |
+|--------|------|----------|
+| GET | `/kitchen/orders/` | Позиции своей станции (`?status=` optional) |
+| GET | `/kitchen/items/{id}/` | Детали своей позиции (чужая → 404) |
+| POST | `/kitchen/items/{id}/status/` | Смена статуса позиции |
+
+По умолчанию список без `READY`/`CANCELLED`. Сортировка: старые сначала.
+
+### Item status machine
+
+```text
+NEW → PREPARING | CANCELLED
+PREPARING → READY | CANCELLED
+READY / CANCELLED — terminal
+```
+
+`POST .../status/` body: `{ "status", "operation_id" }`.  
+Идемпотентность по `operation_id` + hash; повтор того же статуса без нового события; чужая станция → 404.
+
+### Order cooking_status aggregate
+
+| Items | Order.cooking_status |
+|-------|----------------------|
+| все NEW | NEW |
+| есть PREPARING | IN_PROGRESS |
+| все READY/CANCELLED и ≥1 READY | READY |
+| все CANCELLED | CANCELLED |
+
+`payment_status` и суммы не меняются.
 
 ---
 

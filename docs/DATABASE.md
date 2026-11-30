@@ -195,7 +195,7 @@ server_events, system_settings, audit_logs, loyalty_settings
 | created_by_user | FK null | |
 | customer | FK null | (позже) |
 | payment_status | CharField | PAID / UNPAID |
-| cooking_status | CharField | NEW / CANCELLED (+ позже READY/COMPLETED) |
+| cooking_status | CharField | NEW / IN_PROGRESS / READY / CANCELLED |
 | subtotal / discount_total / bonus_spent / total | int (kopecks) | |
 | comment | TextField blank | |
 | menu_version_snapshot | int | версия меню на момент локального создания |
@@ -226,7 +226,7 @@ server_events, system_settings, audit_logs, loyalty_settings
 | kitchen_station | FK null SET_NULL | маршрутизация |
 | menu_version_snapshot | int | |
 | quantity | int/Decimal | |
-| status | CharField | NEW…CANCELLED |
+| status | CharField | NEW / PREPARING / READY / CANCELLED |
 | comment | TextField blank | |
 | created_at | datetime | |
 
@@ -234,9 +234,11 @@ server_events, system_settings, audit_logs, loyalty_settings
 
 ### `order_events`
 
-Типы: `ORDER_CREATED`, `ITEM_*`, `ORDER_CANCELLED`, `ORDER_COMPLETED`, `PAYMENT_CONFIRMED`, …
+Типы: `ORDER_CREATED`, `ITEM_STATUS_CHANGED`, `ORDER_CANCELLED`, `PAYMENT_CONFIRMED`, …  
 
-Статус заказа считается из items + terminal events.
+Поля идемпотентности kitchen/status ops: `operation_id` (UUID unique null), `request_hash`.
+
+Статус cooking заказа пересчитывается из статусов items.
 
 ---
 
