@@ -92,7 +92,7 @@ flowchart TB
 | **Room** | Единственное долговременное UI/state хранилище на устройстве |
 | **Repository** | Единая точка мутаций: пишет Room + Outbox; не вызывает «тихие» API из UI |
 | **SyncEngine** | Отправитель outbox через process-wide mutex + atomic claim; backoff; reconcile UNKNOWN; pull/catch-up |
-| **WorkManager SyncWorker** | Периодический/триггерный flush при Connectivity + после boot; тот же mutex, без обхода |
+| **WorkManager SyncWorker** | Периодический/триггерный flush при Connectivity + после boot; тот же process + mutex; **не** отдельный process |
 | **Kitchen WS client** | Уже есть: событие → REST refresh / enqueue pull (не мутации) |
 
 ---
@@ -214,7 +214,7 @@ stateDiagram-v2
 
 ### 5.4. Атомарный claim, process-wide mutex и конкурентные исполнители
 
-На одном устройстве могут одновременно жить несколько точек входа: foreground `SyncEngine`, `WorkManager SyncWorker`, reconnect-triggered flush, manual sync. **Одна и та же outbox-строка не должна уходить в сеть двумя параллельными HTTP-запросами.** Это обеспечивается **двумя** клиентскими механизмами (§5.4.6); lease alone для этого **недостаточен**.
+На одном устройстве могут одновременно жить несколько точек входа: foreground `SyncEngine`, `WorkManager SyncWorker`, reconnect-triggered flush, manual sync — все в **одном** Android-процессе. Под process-wide mutex в сеть уходит **не больше одной** outbox HTTP-отправки за раз (последовательно, включая «независимые» ops). Параллельные HTTP одной строки или двух разных строк внутри процесса **запрещены** в MVP. Это обеспечивается mutex + atomic claim (§5.4.6); lease alone **недостаточен**.
 
 #### 5.4.1. Условный claim в Room transaction
 
@@ -243,31 +243,40 @@ COMMIT;
 
 #### 5.4.2. Process-wide mutex (обязательный)
 
-Все точки входа в синхронизацию используют **один** process-wide mutex (например `Mutex` / single-thread sync dispatcher / exclusive `SyncGate`):
+Все точки входа в синхронизацию используют **один** process-wide mutex (например Kotlin `Mutex` / single-thread sync dispatcher / exclusive `SyncGate`).
+
+**MVP-модель отправки:** mutex удерживается от claim до завершения HTTP и persist в Room → **все** outbox-операции одного Android-процесса уходят в сеть **последовательно**. Независимые операции внутри одного процесса **не** отправляются параллельно. Параллельность — только между **разными физическими устройствами** (у каждого свой процесс, свой SyncEngine, свой локальный mutex; сервер принимает их одновременно).
 
 | Правило | Смысл |
 |---------|--------|
 | Единый lock | SyncEngine, WorkManager SyncWorker, foreground flush, reconnect flush, manual sync — **один** механизм |
+| Один Android-процесс | Все MVP entry points работают в **одном** process приложения; WorkManager **не** должен запускать SyncWorker в отдельном процессе |
 | Обход запрещён | Прямой push outbox в обход mutex **запрещён** |
-| Hold across HTTP | Пока HTTP-запрос операции выполняется, mutex **не** освобождается |
-| Release after persist | После завершения HTTP результат фиксируется в Room, затем mutex отпускается |
+| Hold across HTTP | От claim до конца HTTP + Room persist mutex **не** освобождается |
+| Sequential send | Внутри процесса в сети одновременно не больше одной outbox HTTP-отправки |
+| Release after persist | После фиксации результата в Room mutex отпускается; затем можно claim следующей op |
 | Process death | Mutex освобождается ОС; после нового запуска разрешён recovery просроченных `IN_PROGRESS` |
+| Не inter-process | Обычный in-process Kotlin `Mutex` **не** защищает от другого Android-процесса; при появлении multi-process компонентов понадобится IPC-lock / иная координация |
 
 ```mermaid
 flowchart TD
   A[Sync entry: WM / foreground / reconnect / manual] --> B{Acquire process-wide mutex}
   B -->|busy| C[Wait or exit: no parallel send/recovery]
   B -->|acquired| D[Optional: recover stale IN_PROGRESS]
-  D --> E[Atomic Room claim candidate]
-  E -->|rows=0| F[Next candidate or release mutex]
+  D --> E[Atomic Room claim next ready op]
+  E -->|rows=0| F[Release mutex if queue idle]
   E -->|rows=1| G[HTTP with frozen payload]
   G --> H[Persist outcome in Room]
   H --> I[Release mutex]
+  I --> J[Next entry may claim another op]
 ```
 
 Пока mutex удерживается владельцем с активным HTTP, другой executor **не** может:
 - запустить recovery `IN_PROGRESS` → `UNKNOWN_RESULT`;
-- claim и повторно отправить тот же `operation_id`.
+- claim / отправить **любую** другую outbox-операцию (в т.ч. «независимую»);
+- повторно отправить тот же `operation_id`.
+
+**Будущая оптимизация (не MVP):** если понадобится параллельная отправка независимых операций внутри одного устройства — расширить до per-operation locking и отдельной координации recovery. Это **не** входит в MVP и не должно усложнять текущую реализацию.
 
 #### 5.4.3. Lease (диагностика и crash recovery, не sole lock)
 
@@ -315,7 +324,7 @@ flowchart TD
 | # | Механизм | Что гарантирует | Чего **не** гарантирует |
 |---|----------|-----------------|-------------------------|
 | 1 | **Atomic Room claim** | Два executor'а не получают одну outbox-строку одновременно (`rowsAffected ≤ 1`) | Что HTTP первого уже закончился, если кто-то смотрит только на `lease_until` |
-| 2 | **Process-wide mutex** | Внутри процесса нет параллельного send одной op и нет recovery, пока предыдущий HTTP ещё выполняется; все entry points через один lock | Защиту после kill процесса (тогда нужен lease + identical retry) |
+| 2 | **Process-wide mutex** | Внутри одного Android-процесса все outbox HTTP последовательны; нет recovery, пока идёт send; все entry points через один lock | Защиту после kill процесса; защиту от **другого** Android-процесса (нужен IPC-lock); in-process parallelism независимых ops (не MVP) |
 | 3 | **Lease + `claimed_by`** | Crash/boot recovery эвристика; диагностика владельца; согласованность с timeout / продление | Само по себе отсутствие параллельных HTTP при живом процессе |
 | 4 | **Server idempotency** | Повтор с тем же `operation_id`+payload не даёт второго бизнес-эффекта | Замену клиентской блокировки; не оправдывает параллельные in-flight запросы |
 
@@ -485,23 +494,23 @@ flowchart TD
 
 1. **Топология:** операция с `depends_on_operation_id` claim-ится только если зависимость в `CONFIRMED`.
 2. **`ORDER_CONFIRM_PAYMENT` не отправляется** до `ORDER_CREATE` → `CONFIRMED` (dependency edge обязательна).
-3. **Один заказ — последовательно:** все outbox-ops с одним `entity_id` = order UUID обрабатываются строго по цепочке зависимостей / `created_at` (create → payment; не параллелить create и payment одного заказа).
-4. **Независимые операции — параллельно:** разные заказы и `KITCHEN_ITEM_STATUS` по разным `item_id` могут claim-иться и уходить в сеть одновременно разными executors (в пределах лимита concurrency).
-5. **Одна операция — один отправитель:** process-wide mutex + atomic claim (§5.4); два worker instances **не** шлют один и тот же `operation_id` параллельно.
-6. Kitchen ops на кухонном планшете независимы от operator create на другом устройстве; на одном device — claim + FIFO/`created_at`.
+3. **Один заказ — последовательно:** outbox-ops с одним `entity_id` = order UUID — по цепочке зависимостей / `created_at` (create → payment).
+4. **Внутри одного Android-процесса — всё последовательно (MVP):** один process-wide mutex (§5.4.2); claim → HTTP → Room persist → release; независимые заказы / kitchen items **не** уходят в сеть параллельно на одном устройстве — только друг за другом (очередь ready-ops).
+5. **Одна операция — один отправитель:** mutex + atomic claim; два entry points **не** шлют один `operation_id` параллельно и не шлют две разные ops параллельно в одном процессе.
+6. **Между устройствами — параллельно:** operator-планшет и kitchen-планшеты (HOT/COLD/GRILL) синхронизируются одновременно каждый со своим SyncEngine/mutex; сервер — точка сходимости.
+7. На одном device порядок ready-ops: зависимости, затем FIFO / `created_at`.
 
 ```mermaid
-flowchart LR
-  subgraph OrderA [Order A — sequential]
-    C1[ORDER_CREATE] --> P1[CONFIRM_PAYMENT]
+flowchart TB
+  subgraph DeviceA [Operator tablet — sequential under one mutex]
+    C1[ORDER_CREATE A] --> P1[CONFIRM_PAYMENT A]
+    P1 --> C2[ORDER_CREATE B]
   end
-  subgraph OrderB [Order B — parallel to A]
-    C2[ORDER_CREATE]
+  subgraph DeviceB [Kitchen HOT — own process mutex]
+    K1[ITEM_STATUS i1] --> K2[ITEM_STATUS i2]
   end
-  subgraph Kitchen [Independent items]
-    K1[ITEM_STATUS i1]
-    K2[ITEM_STATUS i2]
-  end
+  DeviceA -.->|concurrent via server| S[(Django REST)]
+  DeviceB -.->|concurrent via server| S
 ```
 
 ### 8.3. Batch vs single
@@ -640,6 +649,7 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 | Не меняет серверные цены задним числом | Да: CONFLICT path, no silent accept |
 | Не теряет операции при перезапуске | Да: Room outbox (to-be) + mutex-gated lease recovery → UNKNOWN identical retry |
 | Одна op не шлётся двумя workers | Да: process-wide mutex + atomic claim (§5.4); lease alone недостаточна |
+| Нет in-process parallel send независимых ops (MVP) | Да: sequential under one mutex; parallel только между устройствами |
 | Масштаб станций / планшетов | Да: station-scoped kitchen; server fan-out |
 | Backend/API не меняются на 6.1 | Да: docs only |
 
