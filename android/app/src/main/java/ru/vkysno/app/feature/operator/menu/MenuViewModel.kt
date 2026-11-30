@@ -77,6 +77,7 @@ class MenuViewModel @Inject constructor(
 
     fun addToCart(product: MenuProduct) {
         if (!product.isSellable) return
+        if (operatorSession.isCartLocked()) return
         operatorSession.addProduct(product)
     }
 

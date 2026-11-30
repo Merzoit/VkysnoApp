@@ -44,66 +44,118 @@ fun PaymentConfirmationScreen(
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Подтверждение оплаты", style = MaterialTheme.typography.headlineSmall)
-        Text("Предварительно: ${Money.formatRub(state.previewTotalKopecks)}")
-        state.serverTotalKopecks?.let {
+        Text("Оформление заказа", style = MaterialTheme.typography.headlineSmall)
+
+        Text("Предварительная сумма: ${Money.formatRub(state.previewTotalKopecks)}")
+
+        if (!state.orderCreated) {
             Text(
-                "Сумма по серверу: ${Money.formatRub(it)}",
-                style = MaterialTheme.typography.titleMedium,
+                "Сначала создайте заказ. Подтверждение оплаты — отдельный шаг после ответа сервера.",
+                style = MaterialTheme.typography.bodyMedium,
             )
-        }
-        state.orderNumber?.let {
-            Text("Заказ № $it создан, ожидает подтверждения оплаты")
-        }
+            if (state.unknownCreateResult) {
+                Text(
+                    "Предыдущий запрос создания мог выполниться на сервере. " +
+                        "Повтор отправит тот же payload (тот же operation_id и client_created_at).",
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            Button(
+                onClick = viewModel::createOrder,
+                enabled = !state.isBusy,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    when {
+                        state.isCreating -> "Создание…"
+                        state.unknownCreateResult -> "Повторить создание заказа"
+                        else -> "Создать заказ"
+                    },
+                )
+            }
+        } else {
+            state.orderNumber?.let {
+                Text("Заказ № $it создан", style = MaterialTheme.typography.titleMedium)
+            }
+            state.serverTotalKopecks?.let {
+                Text(
+                    "Сумма по серверу: ${Money.formatRub(it)}",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
+            if (state.totalsMismatch) {
+                Text(
+                    "Суммы отличаются: клиент ${Money.formatRub(state.previewTotalKopecks)}, " +
+                        "сервер ${Money.formatRub(state.serverTotalKopecks ?: 0)}. " +
+                        "Авторитетна сумма сервера. Подтвердите оплату отдельно.",
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
 
-        OutlinedTextField(
-            value = state.paymentMethod,
-            onValueChange = viewModel::onPaymentMethodChange,
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Способ оплаты (payment_method)") },
-            singleLine = true,
-            supportingText = { Text("Например CASH_EXTERNAL или CARD_EXTERNAL") },
-        )
-        OutlinedTextField(
-            value = state.paymentReference,
-            onValueChange = viewModel::onPaymentReferenceChange,
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Ссылка / референс (необязательно)") },
-            singleLine = true,
-        )
-
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(
-                checked = state.paymentConfirmedCheckbox,
-                onCheckedChange = viewModel::onConfirmedChange,
-            )
-            Text("Подтверждаю, что заказ уже оплачен")
-        }
-
-        if (state.unknownResult) {
             Text(
-                "Предыдущий запрос мог выполниться на сервере. Повтор использует тот же operation_id.",
-                color = MaterialTheme.colorScheme.error,
+                "Подтверждение оплаты — отдельный запрос. Заказ ещё не считается оплаченным.",
+                style = MaterialTheme.typography.bodyMedium,
             )
+
+            OutlinedTextField(
+                value = state.paymentMethod,
+                onValueChange = viewModel::onPaymentMethodChange,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Способ оплаты (payment_method)") },
+                singleLine = true,
+                enabled = state.paymentFieldsEditable && !state.isBusy,
+                supportingText = { Text("Например CASH_EXTERNAL или CARD_EXTERNAL") },
+            )
+            OutlinedTextField(
+                value = state.paymentReference,
+                onValueChange = viewModel::onPaymentReferenceChange,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Ссылка / референс (необязательно)") },
+                singleLine = true,
+                enabled = state.paymentFieldsEditable && !state.isBusy,
+            )
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(
+                    checked = state.paymentConfirmedCheckbox,
+                    onCheckedChange = viewModel::onConfirmedChange,
+                    enabled = !state.isBusy,
+                )
+                Text("Подтверждаю, что заказ уже оплачен")
+            }
+
+            if (state.unknownPaymentResult) {
+                Text(
+                    "Предыдущий запрос оплаты мог выполниться на сервере. " +
+                        "Повтор использует тот же operation_id, paid_at, method и reference.",
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            Button(
+                onClick = viewModel::confirmPayment,
+                enabled = state.canConfirmPayment,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    when {
+                        state.isConfirmingPayment -> "Подтверждение…"
+                        state.unknownPaymentResult -> "Повторить подтверждение оплаты"
+                        else -> "Подтвердить оплату"
+                    },
+                )
+            }
         }
 
-        Button(
-            onClick = viewModel::submit,
-            enabled = !state.isSubmitting,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(
-                when {
-                    state.isSubmitting -> "Отправка…"
-                    state.unknownResult -> "Повторить ту же операцию"
-                    else -> "Создать заказ и подтвердить оплату"
-                },
-            )
-        }
-        if (state.isSubmitting) CircularProgressIndicator()
+        if (state.isBusy) CircularProgressIndicator()
         state.errorMessage?.let {
             Text(it, color = MaterialTheme.colorScheme.error)
         }
-        TextButton(onClick = onBack) { Text("Назад к корзине") }
+        TextButton(
+            onClick = onBack,
+            enabled = !state.isBusy,
+        ) {
+            Text("Назад к корзине")
+        }
     }
 }

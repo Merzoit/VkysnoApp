@@ -11,9 +11,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import ru.vkysno.app.domain.model.AppError
-import ru.vkysno.app.domain.model.ConfirmPaymentDraft
-import ru.vkysno.app.domain.model.CreateOrderDraft
-import ru.vkysno.app.domain.model.CreateOrderItemDraft
 import ru.vkysno.app.domain.model.OrderSummary
 import ru.vkysno.app.domain.repository.OrderRepository
 import ru.vkysno.app.domain.repository.Result
@@ -24,14 +21,22 @@ data class PaymentUiState(
     val previewTotalKopecks: Long = 0,
     val serverTotalKopecks: Long? = null,
     val orderNumber: Long? = null,
+    val orderCreated: Boolean = false,
+    val totalsMismatch: Boolean = false,
     val paymentMethod: String = "CASH_EXTERNAL",
     val paymentReference: String = "",
+    val paymentFieldsEditable: Boolean = true,
     val paymentConfirmedCheckbox: Boolean = false,
-    val isSubmitting: Boolean = false,
+    val isCreating: Boolean = false,
+    val isConfirmingPayment: Boolean = false,
     val errorMessage: String? = null,
-    val unknownResult: Boolean = false,
+    val unknownCreateResult: Boolean = false,
+    val unknownPaymentResult: Boolean = false,
     val completedOrder: OrderSummary? = null,
-)
+) {
+    val isBusy: Boolean get() = isCreating || isConfirmingPayment
+    val canConfirmPayment: Boolean get() = orderCreated && !isBusy
+}
 
 @HiltViewModel
 class PaymentViewModel @Inject constructor(
@@ -46,27 +51,34 @@ class PaymentViewModel @Inject constructor(
         operatorSession.pending,
         local,
     ) { cart, pending, loc ->
+        val frozenPreview = pending?.previewTotalKopecks ?: cart.totalKopecks
+        val created = pending?.createdOrder
         PaymentUiState(
-            previewTotalKopecks = cart.totalKopecks,
-            serverTotalKopecks = pending?.createdOrder?.totalKopecks ?: loc.serverTotal,
-            orderNumber = pending?.createdOrder?.number ?: loc.orderNumber,
-            paymentMethod = loc.paymentMethod,
-            paymentReference = loc.paymentReference,
+            previewTotalKopecks = frozenPreview,
+            serverTotalKopecks = created?.totalKopecks,
+            orderNumber = created?.number,
+            orderCreated = created != null,
+            totalsMismatch = pending?.totalsMismatch == true,
+            paymentMethod = pending?.paymentMethod ?: loc.paymentMethod,
+            paymentReference = pending?.paymentReference ?: loc.paymentReference,
+            paymentFieldsEditable = pending?.isPaymentStarted != true,
             paymentConfirmedCheckbox = loc.confirmed,
-            isSubmitting = loc.isSubmitting,
+            isCreating = loc.isCreating,
+            isConfirmingPayment = loc.isConfirmingPayment,
             errorMessage = loc.errorMessage,
-            unknownResult = pending?.unknownCreateResult == true ||
-                pending?.unknownPaymentResult == true ||
-                loc.unknownResult,
+            unknownCreateResult = pending?.unknownCreateResult == true || loc.unknownCreateResult,
+            unknownPaymentResult = pending?.unknownPaymentResult == true || loc.unknownPaymentResult,
             completedOrder = loc.completedOrder,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PaymentUiState())
 
     fun onPaymentMethodChange(value: String) {
+        if (!operatorSession.canEditPaymentFields()) return
         local.update { it.copy(paymentMethod = value, errorMessage = null) }
     }
 
     fun onPaymentReferenceChange(value: String) {
+        if (!operatorSession.canEditPaymentFields()) return
         local.update { it.copy(paymentReference = value, errorMessage = null) }
     }
 
@@ -74,104 +86,103 @@ class PaymentViewModel @Inject constructor(
         local.update { it.copy(confirmed = value, errorMessage = null) }
     }
 
-    fun submit() {
+    /** First user action: create order only. Does not call confirm-payment. */
+    fun createOrder() {
+        if (state.value.orderCreated) return
+        viewModelScope.launch {
+            local.update {
+                it.copy(isCreating = true, errorMessage = null, unknownCreateResult = false)
+            }
+            val pending = operatorSession.beginCheckoutIfNeeded()
+            if (pending == null) {
+                local.update {
+                    it.copy(isCreating = false, errorMessage = "Корзина пуста")
+                }
+                return@launch
+            }
+            val draft = pending.toCreateDraft()
+            when (val created = orderRepository.createOrder(draft)) {
+                is Result.Success -> {
+                    operatorSession.markCreateSuccess(created.data)
+                    local.update {
+                        it.copy(
+                            isCreating = false,
+                            unknownCreateResult = false,
+                            errorMessage = null,
+                        )
+                    }
+                }
+                is Result.Failure -> {
+                    if (created.error is AppError.Network || created.error is AppError.Timeout) {
+                        operatorSession.markCreateUnknown()
+                        local.update {
+                            it.copy(
+                                isCreating = false,
+                                unknownCreateResult = true,
+                                errorMessage = "Результат создания заказа неизвестен. " +
+                                    "Повторите тот же запрос без смены операции.",
+                            )
+                        }
+                    } else {
+                        local.update {
+                            it.copy(
+                                isCreating = false,
+                                errorMessage = created.error.toUserMessage(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Second user action: confirm payment for an already created order.
+     * Requires explicit operator checkbox; never runs automatically after create.
+     */
+    fun confirmPayment() {
         val ui = state.value
+        if (!ui.orderCreated) {
+            local.update { it.copy(errorMessage = "Сначала создайте заказ") }
+            return
+        }
         if (!ui.paymentConfirmedCheckbox) {
             local.update {
                 it.copy(errorMessage = "Подтвердите, что заказ уже оплачен")
             }
             return
         }
-        if (ui.paymentMethod.isBlank()) {
+        val method = ui.paymentMethod.trim()
+        if (method.isBlank()) {
             local.update { it.copy(errorMessage = "Укажите способ оплаты") }
             return
         }
         viewModelScope.launch {
-            local.update { it.copy(isSubmitting = true, errorMessage = null) }
-            val pending = operatorSession.beginCheckoutIfNeeded()
-            if (pending.unknownCreateResult && pending.createdOrder == null) {
-                // Retry create with the same ids — do not mint a new operation.
+            local.update {
+                it.copy(isConfirmingPayment = true, errorMessage = null, unknownPaymentResult = false)
             }
-
-            val order = pending.createdOrder ?: run {
-                val cart = operatorSession.cart.value
-                if (cart.isEmpty) {
-                    local.update {
-                        it.copy(isSubmitting = false, errorMessage = "Корзина пуста")
-                    }
-                    return@launch
+            val pending = operatorSession.beginPaymentIfNeeded(
+                paymentMethod = method,
+                paymentReference = ui.paymentReference.trim(),
+            )
+            if (pending == null) {
+                local.update {
+                    it.copy(
+                        isConfirmingPayment = false,
+                        errorMessage = "Нет созданного заказа для подтверждения оплаты",
+                    )
                 }
-                val draft = CreateOrderDraft(
-                    orderId = pending.orderId,
-                    operationId = pending.createOperationId,
-                    menuVersion = cart.menuVersion,
-                    comment = "",
-                    items = cart.lines.map { line ->
-                        CreateOrderItemDraft(
-                            itemId = line.itemId,
-                            productId = line.productId,
-                            quantity = line.quantity,
-                            comment = "",
-                            productName = line.productName,
-                            unitPriceKopecks = line.unitPriceKopecks,
-                            kitchenStationCode = line.kitchenStationCode,
-                            menuVersion = line.menuVersion,
-                        )
-                    },
-                )
-                when (val created = orderRepository.createOrder(draft)) {
-                    is Result.Success -> {
-                        operatorSession.markCreateSuccess(created.data)
-                        local.update {
-                            it.copy(
-                                serverTotal = created.data.totalKopecks,
-                                orderNumber = created.data.number,
-                            )
-                        }
-                        created.data
-                    }
-                    is Result.Failure -> {
-                        if (created.error is AppError.Network || created.error is AppError.Timeout) {
-                            operatorSession.markCreateUnknown()
-                            local.update {
-                                it.copy(
-                                    isSubmitting = false,
-                                    unknownResult = true,
-                                    errorMessage = "Результат создания заказа неизвестен. " +
-                                        "Повторите тот же запрос без смены операции.",
-                                )
-                            }
-                        } else {
-                            local.update {
-                                it.copy(
-                                    isSubmitting = false,
-                                    errorMessage = created.error.toUserMessage(),
-                                )
-                            }
-                        }
-                        return@launch
-                    }
-                }
+                return@launch
             }
-
-            val paymentOp = operatorSession.ensurePaymentOperationId()
-            when (
-                val paid = orderRepository.confirmPayment(
-                    ConfirmPaymentDraft(
-                        orderId = order.id,
-                        operationId = paymentOp,
-                        paymentMethod = local.value.paymentMethod.trim(),
-                        paymentReference = local.value.paymentReference.trim(),
-                    ),
-                )
-            ) {
+            val draft = pending.toPaymentDraft()
+            when (val paid = orderRepository.confirmPayment(draft)) {
                 is Result.Success -> {
                     operatorSession.markPaymentSuccess(paid.data)
                     local.update {
                         it.copy(
-                            isSubmitting = false,
+                            isConfirmingPayment = false,
                             completedOrder = paid.data,
-                            unknownResult = false,
+                            unknownPaymentResult = false,
                         )
                     }
                 }
@@ -180,8 +191,8 @@ class PaymentViewModel @Inject constructor(
                         operatorSession.markPaymentUnknown()
                         local.update {
                             it.copy(
-                                isSubmitting = false,
-                                unknownResult = true,
+                                isConfirmingPayment = false,
+                                unknownPaymentResult = true,
                                 errorMessage = "Результат подтверждения оплаты неизвестен. " +
                                     "Повторите тот же запрос.",
                             )
@@ -189,7 +200,7 @@ class PaymentViewModel @Inject constructor(
                     } else {
                         local.update {
                             it.copy(
-                                isSubmitting = false,
+                                isConfirmingPayment = false,
                                 errorMessage = paid.error.toUserMessage(),
                             )
                         }
@@ -203,11 +214,11 @@ class PaymentViewModel @Inject constructor(
         val paymentMethod: String = "CASH_EXTERNAL",
         val paymentReference: String = "",
         val confirmed: Boolean = false,
-        val isSubmitting: Boolean = false,
+        val isCreating: Boolean = false,
+        val isConfirmingPayment: Boolean = false,
         val errorMessage: String? = null,
-        val unknownResult: Boolean = false,
-        val serverTotal: Long? = null,
-        val orderNumber: Long? = null,
+        val unknownCreateResult: Boolean = false,
+        val unknownPaymentResult: Boolean = false,
         val completedOrder: OrderSummary? = null,
     )
 }

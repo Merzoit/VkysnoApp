@@ -14,7 +14,6 @@ import ru.vkysno.app.domain.model.CreateOrderDraft
 import ru.vkysno.app.domain.model.OrderSummary
 import ru.vkysno.app.domain.repository.OrderRepository
 import ru.vkysno.app.domain.repository.Result
-import java.time.Instant
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -30,7 +29,7 @@ class OrderRepositoryImpl @Inject constructor(
             id = draft.orderId,
             customerId = null,
             comment = draft.comment,
-            clientCreatedAt = Instant.now().toString(),
+            clientCreatedAt = draft.clientCreatedAt,
             menuVersion = draft.menuVersion,
             bonusToSpend = 0,
             promotionIds = emptyList(),
@@ -70,7 +69,7 @@ class OrderRepositoryImpl @Inject constructor(
             operationId = draft.operationId,
             paymentMethod = draft.paymentMethod,
             paymentReference = draft.paymentReference,
-            paidAt = Instant.now().toString(),
+            paidAt = draft.paidAt,
         )
         return try {
             val response = api.confirmPayment(draft.orderId, body)

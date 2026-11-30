@@ -4,17 +4,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import ru.vkysno.app.domain.model.CartLine
 import ru.vkysno.app.domain.model.CartSnapshot
 import ru.vkysno.app.domain.model.MenuProduct
 import ru.vkysno.app.domain.model.OrderSummary
 import ru.vkysno.app.domain.model.PendingOrderOperation
 import ru.vkysno.app.domain.operator.CartCalculator
+import java.time.Instant
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * In-memory operator cart and pending create/payment operation ids.
+ * In-memory operator cart and pending create/payment operation state.
  * Not persisted to Room (offline sync is out of scope).
  */
 @Singleton
@@ -28,40 +30,62 @@ class OperatorSession @Inject constructor() {
     private val _lastResult = MutableStateFlow<OrderSummary?>(null)
     val lastResult: StateFlow<OrderSummary?> = _lastResult.asStateFlow()
 
-    fun addProduct(product: MenuProduct) {
+    /** Cart mutations blocked once a create/payment operation is in progress. */
+    fun isCartLocked(): Boolean = _pending.value != null
+
+    fun canEditPaymentFields(): Boolean {
+        val pending = _pending.value ?: return true
+        return !pending.isPaymentStarted
+    }
+
+    fun addProduct(product: MenuProduct): Boolean {
+        if (isCartLocked()) return false
         _cart.update { CartCalculator.addProduct(it, product) }
+        return true
     }
 
-    fun increase(productId: String) {
+    fun increase(productId: String): Boolean {
+        if (isCartLocked()) return false
         _cart.update { CartCalculator.increase(it, productId) }
+        return true
     }
 
-    fun decrease(productId: String) {
+    fun decrease(productId: String): Boolean {
+        if (isCartLocked()) return false
         _cart.update { CartCalculator.decrease(it, productId) }
+        return true
     }
 
-    fun remove(productId: String) {
+    fun remove(productId: String): Boolean {
+        if (isCartLocked()) return false
         _cart.update { CartCalculator.remove(it, productId) }
+        return true
     }
 
     fun clearCart() {
+        if (isCartLocked()) return
         _cart.value = CartCalculator.clear()
-        _pending.value = null
     }
 
-    fun beginCheckoutIfNeeded(): PendingOrderOperation {
+    /**
+     * Freezes cart + create ids + client_created_at on first call.
+     * Retries reuse the same immutable operation.
+     * Returns null if cart is empty and no operation is already open.
+     */
+    fun beginCheckoutIfNeeded(): PendingOrderOperation? {
         val existing = _pending.value
-        if (existing != null && existing.createdOrder == null) {
+        if (existing != null) {
             return existing
         }
-        if (existing != null && existing.unknownCreateResult) {
-            return existing
-        }
+        val cart = _cart.value
+        if (cart.isEmpty) return null
+        val frozen = freezeCart(cart)
         val created = PendingOrderOperation(
             orderId = UUID.randomUUID().toString(),
             createOperationId = UUID.randomUUID().toString(),
-            paymentOperationId = null,
-            createdOrder = null,
+            clientCreatedAt = Instant.now().toString(),
+            frozenCart = frozen,
+            previewTotalKopecks = frozen.totalKopecks,
         )
         _pending.value = created
         return created
@@ -72,34 +96,37 @@ class OperatorSession @Inject constructor() {
     }
 
     fun markCreateSuccess(order: OrderSummary) {
-        _pending.update {
-            val paymentOp = it?.paymentOperationId ?: UUID.randomUUID().toString()
-            (it ?: PendingOrderOperation(
-                orderId = order.id,
-                createOperationId = UUID.randomUUID().toString(),
-                paymentOperationId = paymentOp,
-                createdOrder = order,
-            )).copy(
+        _pending.update { current ->
+            current?.copy(
                 orderId = order.id,
                 createdOrder = order,
                 unknownCreateResult = false,
-                paymentOperationId = paymentOp,
             )
         }
         _lastResult.value = order
     }
 
-    fun ensurePaymentOperationId(): String {
-        val current = _pending.value
-        val op = current?.paymentOperationId ?: UUID.randomUUID().toString()
-        _pending.value = current?.copy(paymentOperationId = op)
-            ?: PendingOrderOperation(
-                orderId = current?.orderId ?: "",
-                createOperationId = current?.createOperationId ?: UUID.randomUUID().toString(),
-                paymentOperationId = op,
-                createdOrder = current?.createdOrder,
-            )
-        return op
+    /**
+     * Freezes payment_operation_id, paid_at, method and reference on first call.
+     * Subsequent calls return the same frozen payment request (ignoring new inputs).
+     */
+    fun beginPaymentIfNeeded(
+        paymentMethod: String,
+        paymentReference: String,
+    ): PendingOrderOperation? {
+        val current = _pending.value ?: return null
+        if (current.createdOrder == null) return null
+        if (current.isPaymentStarted) {
+            return current
+        }
+        val started = current.copy(
+            paymentOperationId = UUID.randomUUID().toString(),
+            paidAt = Instant.now().toString(),
+            paymentMethod = paymentMethod,
+            paymentReference = paymentReference,
+        )
+        _pending.value = started
+        return started
     }
 
     fun markPaymentUnknown() {
@@ -107,16 +134,30 @@ class OperatorSession @Inject constructor() {
     }
 
     fun markPaymentSuccess(order: OrderSummary) {
-        _pending.update {
-            it?.copy(createdOrder = order, unknownPaymentResult = false)
-        }
         _lastResult.value = order
         _cart.value = CartCalculator.clear()
         _pending.value = null
     }
 
     fun resetForNewOrder() {
-        clearCart()
+        _pending.value = null
+        _cart.value = CartCalculator.clear()
         _lastResult.value = null
+    }
+
+    private fun freezeCart(cart: CartSnapshot): CartSnapshot {
+        return CartSnapshot(
+            lines = cart.lines.map { line ->
+                CartLine(
+                    productId = line.productId,
+                    productName = line.productName,
+                    unitPriceKopecks = line.unitPriceKopecks,
+                    kitchenStationCode = line.kitchenStationCode,
+                    menuVersion = line.menuVersion,
+                    quantity = line.quantity,
+                    itemId = line.itemId,
+                )
+            },
+        )
     }
 }

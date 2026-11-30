@@ -15,6 +15,7 @@ data class OrderSummary(
 data class CreateOrderDraft(
     val orderId: String,
     val operationId: String,
+    val clientCreatedAt: String,
     val menuVersion: Int,
     val comment: String,
     val items: List<CreateOrderItemDraft>,
@@ -36,14 +37,69 @@ data class ConfirmPaymentDraft(
     val operationId: String,
     val paymentMethod: String,
     val paymentReference: String,
+    val paidAt: String,
 )
 
-/** Tracks in-flight create/payment so retries reuse the same operation ids. */
+/**
+ * In-memory create/payment operation.
+ * Timestamps and cart/payment fields are frozen at operation start for idempotent retries.
+ */
 data class PendingOrderOperation(
     val orderId: String,
     val createOperationId: String,
-    val paymentOperationId: String?,
-    val createdOrder: OrderSummary?,
+    val clientCreatedAt: String,
+    val frozenCart: CartSnapshot,
+    val previewTotalKopecks: Long,
+    val createdOrder: OrderSummary? = null,
     val unknownCreateResult: Boolean = false,
+    val paymentOperationId: String? = null,
+    val paidAt: String? = null,
+    val paymentMethod: String? = null,
+    val paymentReference: String? = null,
     val unknownPaymentResult: Boolean = false,
-)
+) {
+    val isCreateStarted: Boolean get() = true
+    val isOrderCreated: Boolean get() = createdOrder != null
+    val isPaymentStarted: Boolean get() = paymentOperationId != null
+    val totalsMismatch: Boolean
+        get() {
+            val server = createdOrder?.totalKopecks ?: return false
+            return server != previewTotalKopecks
+        }
+
+    fun toCreateDraft(comment: String = ""): CreateOrderDraft {
+        return CreateOrderDraft(
+            orderId = orderId,
+            operationId = createOperationId,
+            clientCreatedAt = clientCreatedAt,
+            menuVersion = frozenCart.menuVersion,
+            comment = comment,
+            items = frozenCart.lines.map { line ->
+                CreateOrderItemDraft(
+                    itemId = line.itemId,
+                    productId = line.productId,
+                    quantity = line.quantity,
+                    comment = "",
+                    productName = line.productName,
+                    unitPriceKopecks = line.unitPriceKopecks,
+                    kitchenStationCode = line.kitchenStationCode,
+                    menuVersion = line.menuVersion,
+                )
+            },
+        )
+    }
+
+    fun toPaymentDraft(): ConfirmPaymentDraft {
+        val op = paymentOperationId
+            ?: error("payment operation not started")
+        val at = paidAt ?: error("paid_at not frozen")
+        val method = paymentMethod ?: error("payment_method not frozen")
+        return ConfirmPaymentDraft(
+            orderId = createdOrder?.id ?: orderId,
+            operationId = op,
+            paymentMethod = method,
+            paymentReference = paymentReference.orEmpty(),
+            paidAt = at,
+        )
+    }
+}

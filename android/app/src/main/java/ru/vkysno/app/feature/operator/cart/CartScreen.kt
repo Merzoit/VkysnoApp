@@ -46,6 +46,10 @@ fun CartScreen(
             TextButton(onClick = onBack) { Text("К меню") }
         }
 
+        state.lockMessage?.let {
+            Text(it, color = MaterialTheme.colorScheme.error)
+        }
+
         if (cart.isEmpty) {
             Text("Корзина пуста")
         } else {
@@ -60,15 +64,17 @@ fun CartScreen(
                             "${Money.formatRub(line.unitPriceKopecks)} × ${line.quantity} = " +
                                 Money.formatRub(line.lineTotalKopecks),
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { viewModel.decrease(line.productId) }) {
-                                Text("−")
-                            }
-                            OutlinedButton(onClick = { viewModel.increase(line.productId) }) {
-                                Text("+")
-                            }
-                            TextButton(onClick = { viewModel.remove(line.productId) }) {
-                                Text("Удалить")
+                        if (!state.cartLocked) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = { viewModel.decrease(line.productId) }) {
+                                    Text("−")
+                                }
+                                OutlinedButton(onClick = { viewModel.increase(line.productId) }) {
+                                    Text("+")
+                                }
+                                TextButton(onClick = { viewModel.remove(line.productId) }) {
+                                    Text("Удалить")
+                                }
                             }
                         }
                     }
@@ -87,7 +93,7 @@ fun CartScreen(
                 onClick = onContinue,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("К оплате")
+                Text(if (state.cartLocked) "К оформлению" else "Оформить заказ")
             }
         }
     }
