@@ -199,10 +199,14 @@ class SyncEngine @Inject constructor(
                         serverResultJson = disposition.serverResultJson,
                     )
                 }
-                // If response identifies a task, local row must match legacy entityId + station.
-                val responseTaskId = dto.resolvedTaskId()
-                val local = kitchenItemDao.getById(responseTaskId)
-                if (local != null) {
+                // Explicit task_id only — never treat dto.id as explicit for legacy.
+                val explicitTaskId = dto.explicitTaskId()
+                if (explicitTaskId != null) {
+                    val local = kitchenItemDao.getById(explicitTaskId)
+                        ?: return OutboxSendDisposition.Conflict(
+                            lastError = "KITCHEN_LEGACY_TASK_UNKNOWN: task_id=$explicitTaskId",
+                            serverResultJson = disposition.serverResultJson,
+                        )
                     if (local.orderItemId.isNotBlank() &&
                         local.orderItemId != claimed.entityId
                     ) {
@@ -223,6 +227,26 @@ class SyncEngine @Inject constructor(
                                 "response=$responseStation local=${local.stationCode}",
                             serverResultJson = disposition.serverResultJson,
                         )
+                    }
+                } else {
+                    // No explicit task_id: station contradiction vs unambiguous local row.
+                    val responseStation = dto.kitchenStationCode?.takeIf { it.isNotBlank() }
+                    if (responseStation != null) {
+                        val byStation = kitchenItemDao.getByOrderItemIdAndStation(
+                            claimed.entityId,
+                            responseStation,
+                        )
+                        val singles = kitchenItemDao.getByOrderItemId(claimed.entityId)
+                        if (byStation == null && singles.size == 1 &&
+                            singles.single().stationCode.isNotBlank() &&
+                            singles.single().stationCode != responseStation
+                        ) {
+                            return OutboxSendDisposition.Conflict(
+                                lastError = "KITCHEN_LEGACY_STATION_MISMATCH: " +
+                                    "response=$responseStation local=${singles.single().stationCode}",
+                                serverResultJson = disposition.serverResultJson,
+                            )
+                        }
                     }
                 }
             }
@@ -488,8 +512,9 @@ class SyncEngine @Inject constructor(
      * Resolve local kitchen_task_cache row for a confirmed/conflicted outbox op.
      *
      * KITCHEN_TASK: entityId is taskId.
-     * LEGACY_ITEM: entityId is OrderItem UUID — map via response task id / orderItemId+station
-     * only when identity is consistent; ambiguous → null (no fake confirm).
+     * LEGACY_ITEM:
+     * - explicit `task_id` → must resolve that row (no orderItemId+station fallback);
+     * - no explicit `task_id` → unambiguous orderItemId+station (or single row) only.
      */
     private suspend fun resolveKitchenCache(
         claimed: OutboxOperationEntity,
@@ -498,29 +523,30 @@ class SyncEngine @Inject constructor(
         when (claimed.targetKind) {
             OutboxTargetKind.KITCHEN_TASK -> return kitchenItemDao.getById(claimed.entityId)
             OutboxTargetKind.LEGACY_ITEM -> {
-                dto?.resolvedTaskId()?.let { taskId ->
-                    val byTask = kitchenItemDao.getById(taskId)
-                    if (byTask != null) {
-                        if (byTask.orderItemId.isNotBlank() &&
-                            byTask.orderItemId != claimed.entityId
-                        ) {
-                            return null
-                        }
-                        val responseStation = dto.kitchenStationCode?.takeIf { it.isNotBlank() }
-                        if (responseStation != null &&
-                            byTask.stationCode.isNotBlank() &&
-                            responseStation != byTask.stationCode
-                        ) {
-                            return null
-                        }
-                        return byTask
+                val explicitTaskId = dto?.explicitTaskId()
+                if (explicitTaskId != null) {
+                    val byTask = kitchenItemDao.getById(explicitTaskId) ?: return null
+                    if (byTask.orderItemId.isNotBlank() &&
+                        byTask.orderItemId != claimed.entityId
+                    ) {
+                        return null
                     }
+                    val responseStation = dto.kitchenStationCode?.takeIf { it.isNotBlank() }
+                    if (responseStation != null &&
+                        byTask.stationCode.isNotBlank() &&
+                        responseStation != byTask.stationCode
+                    ) {
+                        return null
+                    }
+                    return byTask
                 }
+                // No explicit task_id: do not treat dto.id as task identity for legacy.
                 val station = dto?.kitchenStationCode?.takeIf { it.isNotBlank() }
                     ?: deviceDao.get()?.kitchenStationCode?.takeIf { it.isNotBlank() }
                 if (station != null) {
                     kitchenItemDao.getByOrderItemIdAndStation(claimed.entityId, station)
                         ?.let { return it }
+                    return null
                 }
                 val byItem = kitchenItemDao.getByOrderItemId(claimed.entityId)
                 return byItem.singleOrNull()

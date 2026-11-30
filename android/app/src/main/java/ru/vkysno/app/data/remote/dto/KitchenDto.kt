@@ -29,8 +29,14 @@ data class KitchenItemDto(
     @Json(name = "kitchen_station_code") val kitchenStationCode: String? = null,
     @Json(name = "created_at") val createdAt: String,
 ) {
-    /** Resolved KitchenTask UUID (prefers explicit task_id). */
-    fun resolvedTaskId(): String = taskId?.takeIf { it.isNotBlank() } ?: id
+    /**
+     * Explicit `task_id` from JSON only (blank/null → absent).
+     * Do not treat [id] as an explicit task_id for legacy identity checks.
+     */
+    fun explicitTaskId(): String? = taskId?.takeIf { it.isNotBlank() }
+
+    /** Resolved KitchenTask UUID (prefers explicit task_id, else [id]). */
+    fun resolvedTaskId(): String = explicitTaskId() ?: id
 
     /** Resolved OrderItem UUID when the server sent it. */
     fun resolvedOrderItemId(): String? = orderItemId?.takeIf { it.isNotBlank() }

@@ -27,9 +27,7 @@ class KitchenTaskOutboxLinker @Inject constructor(
     /**
      * Kitchen outbox ops for [task], oldest first (legacy + task-scoped).
      *
-     * [deviceStationCode] is required to disambiguate multi-station dishes;
-     * when null and multiple stations exist for the same OrderItem, legacy ops
-     * are not attributed.
+     * [deviceStationCode] scopes legacy binding to the device station when set.
      */
     suspend fun operationsForTask(
         task: KitchenItemEntity,
@@ -64,9 +62,6 @@ class KitchenTaskOutboxLinker @Inject constructor(
                     it.status.isKitchenUnfinishedTip()
             }
 
-    /**
-     * Tip statuses that still affect dependsOn / localDesired (includes CONFLICT block).
-     */
     private fun OutboxStatus.isKitchenUnfinishedTip(): Boolean =
         this != OutboxStatus.CONFIRMED && this != OutboxStatus.FAILED_FINAL
 
@@ -75,23 +70,22 @@ class KitchenTaskOutboxLinker @Inject constructor(
      *
      * Rules:
      * 1. entityId == task.orderItemId
-     * 2. Local cache has this task at (orderItemId, stationCode)
-     * 3. If several KitchenTasks share the OrderItem (HOT+COLD) → **do not**
-     *    auto-bind (legacy outbox has no station field; never guess HOT vs COLD).
-     *    Single-station kitchen devices only cache their station → size==1 in practice.
-     *
-     * [deviceStationCode] is reserved for callers / future station-tagged legacy rows;
-     * it must not invent a HOT↔COLD link by itself.
+     * 2. If [deviceStationCode] is set, it must equal [task].stationCode
+     * 3. Local cache has this task at (orderItemId, stationCode)
+     * 4. If several KitchenTasks share the OrderItem (HOT+COLD) → do not auto-bind
      */
     suspend fun legacyBelongsToTask(
         op: OutboxOperationEntity,
         task: KitchenItemEntity,
-        @Suppress("UNUSED_PARAMETER") deviceStationCode: String?,
+        deviceStationCode: String?,
     ): Boolean {
         if (op.operationType != OutboxOperationType.KITCHEN_ITEM_STATUS) return false
         if (op.targetKind != OutboxTargetKind.LEGACY_ITEM) return false
         if (op.entityId != task.orderItemId) return false
         if (task.orderItemId.isBlank() || task.stationCode.isBlank()) return false
+
+        val deviceStation = deviceStationCode?.takeIf { it.isNotBlank() }
+        if (deviceStation != null && deviceStation != task.stationCode) return false
 
         val stationMatch = kitchenItemDao.getByOrderItemIdAndStation(
             orderItemId = op.entityId,
@@ -100,7 +94,6 @@ class KitchenTaskOutboxLinker @Inject constructor(
         if (stationMatch == null || stationMatch.taskId != task.taskId) return false
 
         val allForItem = kitchenItemDao.getByOrderItemId(op.entityId)
-        // Ambiguous multi-station dish: refuse automatic attribution.
         if (allForItem.size > 1) return false
         return true
     }

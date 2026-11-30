@@ -845,6 +845,87 @@ class SyncEngineTest {
     }
 
     @Test
+    fun legacyResponse_unknownExplicitTaskId_notConfirmed() = runBlocking {
+        seedKitchenDevice("HOT")
+        insertKitchenCache(taskId = "task-hot", orderItemId = "oi-1", station = "HOT")
+        insertOutbox(
+            type = OutboxOperationType.KITCHEN_ITEM_STATUS,
+            payload = kitchenPayload("op-legacy"),
+            id = "op-legacy",
+            entityId = "oi-1",
+            targetKind = OutboxTargetKind.LEGACY_ITEM,
+        )
+        coEvery { api.updateKitchenItemStatus(any(), any()) } returns Response.success(
+            kitchenTaskDto(
+                taskId = "task-UNKNOWN",
+                orderItemId = "oi-1",
+                status = "PREPARING",
+                station = "HOT",
+            ),
+        )
+
+        engine.flush()
+
+        val op = db.outboxDao().getById("op-legacy")!!
+        assertEquals(OutboxStatus.CONFLICT, op.status)
+        assertTrue(op.lastError!!.contains("KITCHEN_LEGACY_TASK_UNKNOWN"))
+    }
+
+    @Test
+    fun legacyResponse_withoutExplicitTaskId_mapsByOrderItemAndStation() = runBlocking {
+        seedKitchenDevice("HOT")
+        insertKitchenCache(taskId = "task-hot", orderItemId = "oi-1", station = "HOT")
+        insertOutbox(
+            type = OutboxOperationType.KITCHEN_ITEM_STATUS,
+            payload = kitchenPayload("op-legacy"),
+            id = "op-legacy",
+            entityId = "oi-1",
+            targetKind = OutboxTargetKind.LEGACY_ITEM,
+        )
+        coEvery { api.updateKitchenItemStatus(any(), any()) } returns Response.success(
+            kitchenTaskDto(
+                taskId = "task-hot",
+                orderItemId = "oi-1",
+                status = "PREPARING",
+                station = "HOT",
+                includeExplicitTaskId = false,
+            ),
+        )
+
+        engine.flush()
+
+        assertEquals(OutboxStatus.CONFIRMED, db.outboxDao().getById("op-legacy")!!.status)
+        assertEquals("PREPARING", db.kitchenItemDao().getById("task-hot")!!.serverStatus)
+    }
+
+    @Test
+    fun legacyResponse_stationMismatch_notConfirmed() = runBlocking {
+        seedKitchenDevice("HOT")
+        insertKitchenCache(taskId = "task-hot", orderItemId = "oi-1", station = "HOT")
+        insertOutbox(
+            type = OutboxOperationType.KITCHEN_ITEM_STATUS,
+            payload = kitchenPayload("op-legacy"),
+            id = "op-legacy",
+            entityId = "oi-1",
+            targetKind = OutboxTargetKind.LEGACY_ITEM,
+        )
+        coEvery { api.updateKitchenItemStatus(any(), any()) } returns Response.success(
+            kitchenTaskDto(
+                taskId = "task-hot",
+                orderItemId = "oi-1",
+                status = "PREPARING",
+                station = "COLD",
+            ),
+        )
+
+        engine.flush()
+
+        val op = db.outboxDao().getById("op-legacy")!!
+        assertEquals(OutboxStatus.CONFLICT, op.status)
+        assertTrue(op.lastError!!.contains("KITCHEN_LEGACY_STATION_MISMATCH"))
+    }
+
+    @Test
     fun legacyResponse_orderItemMismatch_notConfirmed() = runBlocking {
         seedKitchenDevice("HOT")
         insertKitchenCache(taskId = "task-hot", orderItemId = "oi-1", station = "HOT")
@@ -1028,9 +1109,11 @@ class SyncEngineTest {
         orderItemId: String = "oi-$taskId",
         status: String,
         station: String = "HOT",
+        /** When false, omit explicit task_id (legacy may only send id). */
+        includeExplicitTaskId: Boolean = true,
     ) = KitchenItemDto(
         id = taskId,
-        taskId = taskId,
+        taskId = if (includeExplicitTaskId) taskId else null,
         orderItemId = orderItemId,
         orderId = "ord-1",
         orderNumber = 1,
