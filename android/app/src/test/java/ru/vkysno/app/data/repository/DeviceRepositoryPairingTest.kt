@@ -225,4 +225,21 @@ class DeviceRepositoryPairingTest {
         coVerify(exactly = 1) { tokenStore.clear() }
         coVerify(exactly = 1) { preferences.clearRegistrationData() }
     }
+
+    @Test
+    fun `clearRegistration propagates cancellation and skips later stages`() = runTest {
+        stubCommonFlows()
+        coEvery { dao.clear() } throws kotlinx.coroutines.CancellationException("cancelled")
+
+        try {
+            repository().clearRegistration()
+            org.junit.Assert.fail("expected CancellationException")
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            // expected
+        }
+
+        coVerify(exactly = 1) { dao.clear() }
+        coVerify(exactly = 0) { tokenStore.clear() }
+        coVerify(exactly = 0) { preferences.clearRegistrationData() }
+    }
 }

@@ -3,6 +3,7 @@ package ru.vkysno.app.feature.setup
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -73,6 +74,8 @@ class BootViewModel @Inject constructor(
                 reconciliation.update {
                     ReconciliationState(completed = true, failed = false, errorMessage = null)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 reconciliation.update {
                     ReconciliationState(

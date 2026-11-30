@@ -5,6 +5,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -110,6 +111,22 @@ class BootViewModelTest {
             gate.complete(Unit)
             advanceUntilIdle()
             assertEquals(BootDestination.DeviceStatus, awaitItem().destination)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `cancellation during reconcile is not turned into Error`() = runTest {
+        isPaired.value = true
+        coEvery { repository.reconcileLocalRegistration() } throws CancellationException("cancelled")
+
+        val viewModel = BootViewModel(repository)
+        viewModel.state.test {
+            assertEquals(BootDestination.Loading, awaitItem().destination)
+            advanceUntilIdle()
+            expectNoEvents()
+            assertEquals(BootDestination.Loading, viewModel.state.value.destination)
+            assertNotEquals(BootDestination.Error, viewModel.state.value.destination)
             cancelAndIgnoreRemainingEvents()
         }
     }

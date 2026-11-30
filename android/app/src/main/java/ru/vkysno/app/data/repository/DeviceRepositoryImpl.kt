@@ -1,5 +1,6 @@
 package ru.vkysno.app.data.repository
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
@@ -162,14 +163,29 @@ class DeviceRepositoryImpl @Inject constructor(
     override suspend fun clearRegistration(): Result<Unit> {
         val failures = mutableListOf<String>()
 
-        runCatching { deviceDao.clear() }
-            .onFailure { failures += "room: ${it.javaClass.simpleName}" }
+        try {
+            deviceDao.clear()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            failures += "room: ${t.javaClass.simpleName}"
+        }
 
-        runCatching { tokenStore.clear() }
-            .onFailure { failures += "token: ${it.javaClass.simpleName}" }
+        try {
+            tokenStore.clear()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            failures += "token: ${t.javaClass.simpleName}"
+        }
 
-        runCatching { preferences.clearRegistrationData() }
-            .onFailure { failures += "prefs: ${it.javaClass.simpleName}" }
+        try {
+            preferences.clearRegistrationData()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            failures += "prefs: ${t.javaClass.simpleName}"
+        }
 
         return if (failures.isEmpty()) {
             Result.Success(Unit)
