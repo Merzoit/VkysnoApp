@@ -21,7 +21,7 @@ User = get_user_model()
 
 def _compose_file() -> Path:
     candidates = [
-        Path("/app/docker-compose.yml"),  # mounted in Docker Compose
+        Path("/run/vkysno/docker-compose.yml"),  # mounted in Docker Compose
         Path(__file__).resolve().parents[4] / "docker-compose.yml",  # host repo root
         Path.cwd() / "docker-compose.yml",
         Path.cwd().parent / "docker-compose.yml",

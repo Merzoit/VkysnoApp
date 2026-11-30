@@ -47,8 +47,8 @@ services:
       REDIS_PORT: 6379
     volumes:
       - ./backend:/app
-      # Available inside container for security/config tests.
-      - ./docker-compose.yml:/app/docker-compose.yml:ro
+      # Outside /app bind-mount so host tree is not polluted; used by config tests.
+      - ./docker-compose.yml:/run/vkysno/docker-compose.yml:ro
     # Published on all interfaces so Android tablets can reach the API on LAN.
     ports:
       - "${WEB_PORT:-8000}:8000"
