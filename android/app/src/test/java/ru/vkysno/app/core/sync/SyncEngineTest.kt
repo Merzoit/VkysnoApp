@@ -201,7 +201,7 @@ class SyncEngineTest {
         assertEquals(OutboxStatus.UNKNOWN_RESULT, op.status)
         assertEquals("op-to", op.operationId)
         assertEquals(payload, op.payload)
-        assertEquals("hash-create", op.payloadHash)
+        assertEquals(OutboxPayloadHasher.sha256Hex(payload), op.payloadHash)
         assertEquals(1, op.retryCount)
         assertTrue(op.nextRetryAtEpochMs!! > clock.nowEpochMs())
     }
@@ -333,7 +333,7 @@ class SyncEngineTest {
                 operationType = OutboxOperationType.ORDER_CREATE,
                 entityId = "ord-1",
                 payload = payload,
-                payloadHash = "hash-create",
+                payloadHash = OutboxPayloadHasher.sha256Hex(payload),
                 createdAtEpochMs = 1L,
                 status = OutboxStatus.IN_PROGRESS,
                 claimedAtEpochMs = clock.nowEpochMs() - 120_000L,
@@ -347,7 +347,7 @@ class SyncEngineTest {
         val op = db.outboxDao().getById("op-stale")!!
         assertEquals(OutboxStatus.CONFIRMED, op.status)
         assertEquals(payload, op.payload)
-        assertEquals("hash-create", op.payloadHash)
+        assertEquals(OutboxPayloadHasher.sha256Hex(payload), op.payloadHash)
         assertEquals("op-stale", op.operationId)
         assertNull(op.claimedBy)
     }
@@ -426,7 +426,7 @@ class SyncEngineTest {
         assertNull(op.leaseUntilEpochMs)
         assertEquals("op-cancel", op.operationId)
         assertEquals(payload, op.payload)
-        assertEquals("hash-create", op.payloadHash)
+        assertEquals(OutboxPayloadHasher.sha256Hex(payload), op.payloadHash)
         assertTrue(job.isCancelled)
     }
 
@@ -518,7 +518,7 @@ class SyncEngineTest {
                 operationType = OutboxOperationType.ORDER_CREATE,
                 entityId = "ord-1",
                 payload = createPayload("op-create"),
-                payloadHash = "hash-create",
+                payloadHash = OutboxPayloadHasher.sha256Hex(createPayload("op-create")),
                 createdAtEpochMs = 1L,
                 status = OutboxStatus.CONFIRMED,
             ),
@@ -715,11 +715,7 @@ class SyncEngineTest {
                 operationType = type,
                 entityId = entityId,
                 payload = payload,
-                payloadHash = when (type) {
-                    OutboxOperationType.ORDER_CREATE -> "hash-create"
-                    OutboxOperationType.ORDER_CONFIRM_PAYMENT -> "hash-pay"
-                    OutboxOperationType.KITCHEN_ITEM_STATUS -> "hash-kit"
-                },
+                payloadHash = OutboxPayloadHasher.sha256Hex(payload),
                 createdAtEpochMs = when (id) {
                     "op-1", "op-create", "op-a" -> 1L
                     "op-2", "op-pay", "op-b" -> 2L

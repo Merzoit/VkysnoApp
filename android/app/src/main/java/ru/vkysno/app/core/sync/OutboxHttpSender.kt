@@ -67,6 +67,7 @@ class OutboxHttpSender @Inject constructor(
                 OutboxSendDisposition.FailedFinal("PAYLOAD_DECODE: CreateOrderRequestDto"),
             )
         mismatchOrNull(op.operationId, body.operationId)?.let { return HttpAttempt(it) }
+        hashMismatchOrNull(op)?.let { return HttpAttempt(it) }
         val response = api.createOrder(body)
         return mapOrderResponse(op, response, now)
     }
@@ -77,6 +78,7 @@ class OutboxHttpSender @Inject constructor(
                 OutboxSendDisposition.FailedFinal("PAYLOAD_DECODE: ConfirmPaymentRequestDto"),
             )
         mismatchOrNull(op.operationId, body.operationId)?.let { return HttpAttempt(it) }
+        hashMismatchOrNull(op)?.let { return HttpAttempt(it) }
         val response = api.confirmPayment(op.entityId, body)
         return mapOrderResponse(op, response, now)
     }
@@ -87,6 +89,7 @@ class OutboxHttpSender @Inject constructor(
                 OutboxSendDisposition.FailedFinal("PAYLOAD_DECODE: KitchenStatusUpdateRequestDto"),
             )
         mismatchOrNull(op.operationId, body.operationId)?.let { return HttpAttempt(it) }
+        hashMismatchOrNull(op)?.let { return HttpAttempt(it) }
         val response = api.updateKitchenItemStatus(op.entityId, body)
         if (!response.isSuccessful) {
             return HttpAttempt(mapError(op, response, now))
@@ -114,6 +117,14 @@ class OutboxHttpSender @Inject constructor(
         if (payloadOperationId == outboxOperationId) return null
         return OutboxSendDisposition.FailedFinal(
             "PAYLOAD_OPERATION_ID_MISMATCH: outbox=$outboxOperationId payload=$payloadOperationId",
+        )
+    }
+
+    private fun hashMismatchOrNull(op: OutboxOperationEntity): OutboxSendDisposition.FailedFinal? {
+        val actual = OutboxPayloadHasher.sha256Hex(op.payload)
+        if (actual == op.payloadHash) return null
+        return OutboxSendDisposition.FailedFinal(
+            "PAYLOAD_HASH_MISMATCH: expected=${op.payloadHash} actual=$actual",
         )
     }
 

@@ -13,6 +13,8 @@ import kotlinx.coroutines.launch
 import ru.vkysno.app.domain.model.OrderSummary
 import ru.vkysno.app.domain.operator.CheckoutErrorClassifier
 import ru.vkysno.app.domain.operator.OperationErrorKind
+import ru.vkysno.app.domain.operator.OperatorCreateOrderUseCase
+import ru.vkysno.app.domain.operator.OperatorCreateResult
 import ru.vkysno.app.domain.repository.OrderRepository
 import ru.vkysno.app.domain.repository.Result
 import ru.vkysno.app.feature.operator.OperatorSession
@@ -29,7 +31,10 @@ data class PaymentUiState(
     val previewTotalKopecks: Long = 0,
     val serverTotalKopecks: Long? = null,
     val orderNumber: Long? = null,
+    val orderUuid: String? = null,
     val orderCreated: Boolean = false,
+    val awaitingSync: Boolean = false,
+    val createConflict: Boolean = false,
     val totalsMismatch: Boolean = false,
     val paymentMethod: String = "CASH_EXTERNAL",
     val paymentReference: String = "",
@@ -47,14 +52,19 @@ data class PaymentUiState(
     val unknownPaymentResult: Boolean get() = paymentRecovery == RecoveryUiKind.UnknownOutcome
     val canCreateOrder: Boolean
         get() = !orderCreated && !isBusy && createRecovery != RecoveryUiKind.IdempotencyConflict
+    /** Payment only after server-confirmed create (SYNCED). */
     val canConfirmPayment: Boolean
         get() = orderCreated &&
+            !awaitingSync &&
+            !createConflict &&
+            orderNumber != null &&
             !isBusy &&
             paymentRecovery != RecoveryUiKind.IdempotencyConflict
 }
 
 @HiltViewModel
 class PaymentViewModel @Inject constructor(
+    private val createOrderUseCase: OperatorCreateOrderUseCase,
     private val orderRepository: OrderRepository,
     private val operatorSession: OperatorSession,
 ) : ViewModel() {
@@ -71,6 +81,7 @@ class PaymentViewModel @Inject constructor(
         val createRecovery = when {
             pending?.createIdempotencyConflict == true -> RecoveryUiKind.IdempotencyConflict
             pending?.unknownCreateResult == true -> RecoveryUiKind.UnknownOutcome
+            pending?.createConflict == true -> RecoveryUiKind.FinalFailure
             else -> loc.createRecovery
         }
         val paymentRecovery = when {
@@ -82,7 +93,10 @@ class PaymentViewModel @Inject constructor(
             previewTotalKopecks = frozenPreview,
             serverTotalKopecks = created?.totalKopecks,
             orderNumber = created?.number,
-            orderCreated = created != null,
+            orderUuid = pending?.orderId,
+            orderCreated = pending?.isOrderCreated == true,
+            awaitingSync = pending?.awaitingSync == true,
+            createConflict = pending?.createConflict == true,
             totalsMismatch = pending?.totalsMismatch == true,
             paymentMethod = pending?.paymentMethod ?: loc.paymentMethod,
             paymentReference = pending?.paymentReference ?: loc.paymentReference,
@@ -111,9 +125,12 @@ class PaymentViewModel @Inject constructor(
         local.update { it.copy(confirmed = value, errorMessage = null) }
     }
 
-    /** First user action: create order only. Does not call confirm-payment. */
+    /**
+     * Unified create: Room LocalOrder + Outbox, then SyncEngine.flush().
+     * Does not call confirm-payment.
+     */
     fun createOrder() {
-        if (state.value.orderCreated) return
+        if (state.value.orderCreated && !state.value.awaitingSync) return
         if (state.value.createRecovery == RecoveryUiKind.IdempotencyConflict) return
         viewModelScope.launch {
             local.update {
@@ -131,9 +148,9 @@ class PaymentViewModel @Inject constructor(
                 return@launch
             }
             val draft = pending.toCreateDraft()
-            when (val created = orderRepository.createOrder(draft)) {
-                is Result.Success -> {
-                    operatorSession.markCreateSuccess(created.data)
+            when (val outcome = createOrderUseCase.execute(draft)) {
+                is OperatorCreateResult.Synced -> {
+                    operatorSession.markCreateSuccess(outcome.summary)
                     local.update {
                         it.copy(
                             isCreating = false,
@@ -142,19 +159,54 @@ class PaymentViewModel @Inject constructor(
                         )
                     }
                 }
-                is Result.Failure -> handleCreateFailure(created.error)
+                is OperatorCreateResult.AwaitingSync -> {
+                    operatorSession.markLocalCreateAwaitingSync(
+                        orderId = outcome.orderUuid,
+                        previewTotalKopecks = outcome.previewTotalKopecks,
+                    )
+                    local.update {
+                        it.copy(
+                            isCreating = false,
+                            createRecovery = RecoveryUiKind.UnknownOutcome,
+                            errorMessage = "Заказ сохранён локально и ожидает синхронизации. " +
+                                "Локальный id: ${outcome.orderUuid}",
+                        )
+                    }
+                }
+                is OperatorCreateResult.Conflict -> {
+                    operatorSession.markLocalCreateConflict(outcome.message)
+                    local.update {
+                        it.copy(
+                            isCreating = false,
+                            createRecovery = if (outcome.message.contains("IDEMPOTENCY")) {
+                                RecoveryUiKind.IdempotencyConflict
+                            } else {
+                                RecoveryUiKind.FinalFailure
+                            },
+                            errorMessage = outcome.message,
+                        )
+                    }
+                }
+                is OperatorCreateResult.Failed -> handleCreateFailure(outcome.error)
             }
         }
     }
 
     /**
-     * Second user action: confirm payment for an already created order.
+     * Second user action: confirm payment for an already synced order.
      * Requires explicit operator checkbox; never runs automatically after create.
      */
     fun confirmPayment() {
         val ui = state.value
-        if (!ui.orderCreated) {
-            local.update { it.copy(errorMessage = "Сначала создайте заказ") }
+        if (!ui.orderCreated || ui.awaitingSync || ui.orderNumber == null) {
+            local.update {
+                it.copy(
+                    errorMessage = when {
+                        ui.awaitingSync -> "Дождитесь синхронизации заказа с сервером"
+                        else -> "Сначала создайте заказ"
+                    },
+                )
+            }
             return
         }
         if (ui.paymentRecovery == RecoveryUiKind.IdempotencyConflict) return
@@ -267,7 +319,6 @@ class PaymentViewModel @Inject constructor(
                         isConfirmingPayment = false,
                         paymentRecovery = RecoveryUiKind.FinalFailure,
                         errorMessage = message,
-                        // Keep last values editable so the operator can correct them.
                         paymentMethod = lastMethod,
                         paymentReference = lastReference,
                     )

@@ -50,7 +50,8 @@ fun PaymentConfirmationScreen(
 
         if (!state.orderCreated) {
             Text(
-                "Сначала создайте заказ. Подтверждение оплаты — отдельный шаг после ответа сервера.",
+                "Сначала создайте заказ. Он сохранится локально даже без сети. " +
+                    "Подтверждение оплаты — отдельный шаг после синхронизации с сервером.",
                 style = MaterialTheme.typography.bodyMedium,
             )
             when (state.createRecovery) {
@@ -88,6 +89,23 @@ fun PaymentConfirmationScreen(
                 )
             }
         } else {
+            if (state.awaitingSync) {
+                Text(
+                    "Ожидает синхронизации",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.tertiary,
+                )
+                state.orderUuid?.let {
+                    Text("Локальный id: $it", style = MaterialTheme.typography.bodySmall)
+                }
+                Button(
+                    onClick = viewModel::createOrder,
+                    enabled = !state.isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (state.isCreating) "Синхронизация…" else "Повторить синхронизацию")
+                }
+            }
             state.orderNumber?.let {
                 Text("Заказ № $it создан", style = MaterialTheme.typography.titleMedium)
             }

@@ -614,7 +614,7 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 |------|------------|--------|
 | **6.2** | Room schema: menu cache, local_order/items, outbox, sync_state; migrations; DAO | **Сделано** |
 | **6.3** | SyncEngine: outbox push (mutex, claim, recovery, backoff) | **Сделано** (см. §15) |
-| **6.4** | Operator write-local create + enqueue Outbox; conflict UI | Далее |
+| **6.4** | Operator write-local create + enqueue Outbox; conflict UI | **Сделано** (см. §16) |
 | **6.5** | Durable payment outbox after synced create; audit-preserving confirm | Далее |
 | **6.6** | Durable kitchen pending/outbox; migrate KitchenPendingOps → Room | Далее |
 | **6.7** | WorkManager SyncWorker; connectivity/boot triggers | Далее |
@@ -643,10 +643,29 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 
 ### Что ещё не сделано
 - WorkManager / connectivity / boot auto-flush.
-- Enqueue из OperatorSession / KitchenPendingOps.
-- UI offline create / conflict screens.
+- Enqueue из KitchenPendingOps.
 - Menu/kitchen pull в SyncEngine.
 - `kitchen_item_cache`.
+- Payment Outbox (этап 6.5).
+
+---
+
+## 16. Offline Operator create (этап 6.4)
+
+**Код:** `OperatorCreateOrderUseCase` / `OperatorCreateOrderUseCaseImpl`, `CreateOrderPayloadFactory`, `OutboxPayloadHasher`.  
+**UI:** `PaymentViewModel.createOrder()` → единый локальный путь (не прямой `OrderRepository.createOrder`).
+
+### Поток
+1. `OperatorSession.beginCheckoutIfNeeded()` — freeze cart + UUID order/operation + `client_created_at`.
+2. Одна Room-транзакция: `LocalOrder` (`PENDING_SYNC`, `UNPAID`) + items (snapshots) + Outbox `ORDER_CREATE` (`PENDING`).
+3. Payload = точный JSON `CreateOrderRequestDto`; `payloadHash` = SHA-256(UTF-8 payload) один раз при enqueue.
+4. `SyncEngine.flush()`; UI: awaiting sync / SYNCED номер / CONFLICT без silent price change.
+5. Оплата по-прежнему только online `confirm-payment` и **только после** server SYNCED (не в этом этапе Outbox payment).
+
+### Инварианты
+- Повторный tap не mint-ит новые UUID (idempotent enqueue по `operationId` / `orderUuid`).
+- SyncEngine отклоняет `PAYLOAD_HASH_MISMATCH` / `PAYLOAD_OPERATION_ID_MISMATCH` без HTTP.
+- Create ≠ paid.
 
 ---
 

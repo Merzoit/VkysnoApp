@@ -34,7 +34,9 @@ import ru.vkysno.app.data.repository.AuthRepositoryImpl
 import ru.vkysno.app.data.repository.DeviceRepositoryImpl
 import ru.vkysno.app.data.repository.KitchenRepositoryImpl
 import ru.vkysno.app.data.repository.MenuRepositoryImpl
+import ru.vkysno.app.data.repository.OperatorCreateOrderUseCaseImpl
 import ru.vkysno.app.data.repository.OrderRepositoryImpl
+import ru.vkysno.app.domain.operator.OperatorCreateOrderUseCase
 import ru.vkysno.app.domain.repository.AuthRepository
 import ru.vkysno.app.domain.repository.DeviceRepository
 import ru.vkysno.app.domain.repository.KitchenRepository
@@ -150,6 +152,12 @@ abstract class RepositoryModule {
     @Binds
     @Singleton
     abstract fun bindOrderRepository(impl: OrderRepositoryImpl): OrderRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindOperatorCreateOrderUseCase(
+        impl: OperatorCreateOrderUseCaseImpl,
+    ): OperatorCreateOrderUseCase
 
     @Binds
     @Singleton

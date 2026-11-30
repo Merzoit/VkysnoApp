@@ -17,7 +17,7 @@ import javax.inject.Singleton
 
 /**
  * In-memory operator cart and pending create/payment operation state.
- * Not persisted to Room (offline sync is out of scope).
+ * Create goes through Room LocalOrder + Outbox (stage 6.4); cart freeze stays in memory.
  */
 @Singleton
 class OperatorSession @Inject constructor() {
@@ -119,11 +119,43 @@ class OperatorSession @Inject constructor() {
             current?.copy(
                 orderId = order.id,
                 createdOrder = order,
+                awaitingSync = false,
+                createConflict = false,
                 unknownCreateResult = false,
                 createIdempotencyConflict = false,
             )
         }
         _lastResult.value = order
+    }
+
+    /**
+     * Local Room+Outbox commit succeeded; server ack not yet available.
+     * Enables UI "order created / awaiting sync" without unlocking payment.
+     */
+    fun markLocalCreateAwaitingSync(orderId: String, previewTotalKopecks: Long) {
+        _pending.update { current ->
+            current?.copy(
+                orderId = orderId,
+                previewTotalKopecks = previewTotalKopecks,
+                awaitingSync = true,
+                createConflict = false,
+                createdOrder = null,
+                unknownCreateResult = false,
+                createIdempotencyConflict = false,
+            )
+        }
+    }
+
+    fun markLocalCreateConflict(messageHint: String? = null) {
+        _pending.update { current ->
+            current?.copy(
+                awaitingSync = false,
+                createConflict = true,
+                createdOrder = null,
+                unknownCreateResult = false,
+                createIdempotencyConflict = messageHint?.contains("IDEMPOTENCY") == true,
+            )
+        }
     }
 
     /**

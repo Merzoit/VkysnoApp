@@ -51,6 +51,9 @@ data class PendingOrderOperation(
     val frozenCart: CartSnapshot,
     val previewTotalKopecks: Long,
     val createdOrder: OrderSummary? = null,
+    /** Local enqueue done; waiting for SyncEngine / server number. */
+    val awaitingSync: Boolean = false,
+    val createConflict: Boolean = false,
     val unknownCreateResult: Boolean = false,
     val createIdempotencyConflict: Boolean = false,
     val paymentOperationId: String? = null,
@@ -61,7 +64,10 @@ data class PendingOrderOperation(
     val paymentIdempotencyConflict: Boolean = false,
 ) {
     val isCreateStarted: Boolean get() = true
-    val isOrderCreated: Boolean get() = createdOrder != null
+    /** Locally committed and/or server-confirmed create. */
+    val isOrderCreated: Boolean get() = createdOrder != null || awaitingSync || createConflict
+    /** Payment allowed only after server-confirmed create. */
+    val isServerCreateConfirmed: Boolean get() = createdOrder != null
     val isPaymentStarted: Boolean get() = paymentOperationId != null
     val totalsMismatch: Boolean
         get() {

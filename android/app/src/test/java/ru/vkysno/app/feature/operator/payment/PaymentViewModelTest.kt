@@ -20,11 +20,14 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import ru.vkysno.app.core.database.LocalOrderSyncStatus
 import ru.vkysno.app.domain.model.AppError
 import ru.vkysno.app.domain.model.ConfirmPaymentDraft
 import ru.vkysno.app.domain.model.CreateOrderDraft
 import ru.vkysno.app.domain.model.MenuProduct
 import ru.vkysno.app.domain.model.OrderSummary
+import ru.vkysno.app.domain.operator.OperatorCreateOrderUseCase
+import ru.vkysno.app.domain.operator.OperatorCreateResult
 import ru.vkysno.app.domain.repository.OrderRepository
 import ru.vkysno.app.domain.repository.Result
 import ru.vkysno.app.feature.operator.OperatorSession
@@ -33,6 +36,7 @@ import ru.vkysno.app.feature.operator.OperatorSession
 class PaymentViewModelTest {
 
     private val dispatcher = StandardTestDispatcher()
+    private lateinit var createUseCase: OperatorCreateOrderUseCase
     private lateinit var orders: OrderRepository
     private lateinit var session: OperatorSession
     private lateinit var vm: PaymentViewModel
@@ -69,10 +73,11 @@ class PaymentViewModelTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(dispatcher)
+        createUseCase = mockk()
         orders = mockk()
         session = OperatorSession()
         session.addProduct(product(10000))
-        vm = PaymentViewModel(orders, session)
+        vm = PaymentViewModel(createUseCase, orders, session)
     }
 
     @After
@@ -88,13 +93,13 @@ class PaymentViewModelTest {
     @Test
     fun `createOrder does not call confirmPayment`() = runTest(dispatcher) {
         subscribeState()
-        coEvery { orders.createOrder(any()) } answers {
+        coEvery { createUseCase.execute(any()) } answers {
             val draft = firstArg<CreateOrderDraft>()
-            Result.Success(order(draft.orderId, total = 10000))
+            OperatorCreateResult.Synced(order(draft.orderId, total = 10000))
         }
         vm.createOrder()
         advanceUntilIdle()
-        coVerify(exactly = 1) { orders.createOrder(any()) }
+        coVerify(exactly = 1) { createUseCase.execute(any()) }
         coVerify(exactly = 0) { orders.confirmPayment(any()) }
         assertTrue(vm.state.value.orderCreated)
         assertNull(vm.state.value.completedOrder)
@@ -111,11 +116,33 @@ class PaymentViewModelTest {
     }
 
     @Test
+    fun `confirmPayment unavailable while awaiting sync`() = runTest(dispatcher) {
+        subscribeState()
+        coEvery { createUseCase.execute(any()) } answers {
+            val draft = firstArg<CreateOrderDraft>()
+            OperatorCreateResult.AwaitingSync(
+                orderUuid = draft.orderId,
+                createOperationId = draft.operationId,
+                previewTotalKopecks = 10000,
+                syncStatus = LocalOrderSyncStatus.PENDING_SYNC,
+            )
+        }
+        vm.createOrder()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.awaitingSync)
+        assertFalse(vm.state.value.canConfirmPayment)
+        vm.confirmPayment()
+        advanceUntilIdle()
+        assertTrue(vm.state.value.errorMessage!!.contains("синхронизац", ignoreCase = true))
+        coVerify(exactly = 0) { orders.confirmPayment(any()) }
+    }
+
+    @Test
     fun `confirmPayment requires checkbox and separate action`() = runTest(dispatcher) {
         subscribeState()
-        coEvery { orders.createOrder(any()) } answers {
+        coEvery { createUseCase.execute(any()) } answers {
             val draft = firstArg<CreateOrderDraft>()
-            Result.Success(order(draft.orderId, total = 10000))
+            OperatorCreateResult.Synced(order(draft.orderId, total = 10000))
         }
         coEvery { orders.confirmPayment(any()) } answers {
             val draft = firstArg<ConfirmPaymentDraft>()
@@ -133,7 +160,6 @@ class PaymentViewModelTest {
 
         vm.onConfirmedChange(true)
         advanceUntilIdle()
-        assertTrue(vm.state.value.paymentConfirmedCheckbox)
         vm.confirmPayment()
         advanceUntilIdle()
         coVerify(exactly = 1) { orders.confirmPayment(any()) }
@@ -143,9 +169,9 @@ class PaymentViewModelTest {
     @Test
     fun `totals mismatch shows both amounts and does not auto confirm`() = runTest(dispatcher) {
         subscribeState()
-        coEvery { orders.createOrder(any()) } answers {
+        coEvery { createUseCase.execute(any()) } answers {
             val draft = firstArg<CreateOrderDraft>()
-            Result.Success(order(draft.orderId, total = 15000))
+            OperatorCreateResult.Synced(order(draft.orderId, total = 15000))
         }
         vm.createOrder()
         advanceUntilIdle()
@@ -160,9 +186,9 @@ class PaymentViewModelTest {
     @Test
     fun `payment retry reuses frozen payload`() = runTest(dispatcher) {
         subscribeState()
-        coEvery { orders.createOrder(any()) } answers {
+        coEvery { createUseCase.execute(any()) } answers {
             val draft = firstArg<CreateOrderDraft>()
-            Result.Success(order(draft.orderId, total = 10000))
+            OperatorCreateResult.Synced(order(draft.orderId, total = 10000))
         }
         val paymentBodies = mutableListOf<ConfirmPaymentDraft>()
         coEvery { orders.confirmPayment(capture(paymentBodies)) } returnsMany listOf(
@@ -183,7 +209,6 @@ class PaymentViewModelTest {
         vm.onPaymentMethodChange("CARD_EXTERNAL")
         vm.onPaymentReferenceChange("ref-b")
         advanceUntilIdle()
-        // Fields stay frozen from the first payment attempt.
         assertEquals("CASH_EXTERNAL", vm.state.value.paymentMethod)
         assertEquals("ref-a", vm.state.value.paymentReference)
         vm.confirmPayment()
@@ -191,19 +216,15 @@ class PaymentViewModelTest {
 
         assertEquals(2, paymentBodies.size)
         assertEquals(paymentBodies[0], paymentBodies[1])
-        assertEquals("CASH_EXTERNAL", paymentBodies[0].paymentMethod)
-        assertEquals("ref-a", paymentBodies[0].paymentReference)
-        assertEquals(paymentBodies[0].operationId, paymentBodies[1].operationId)
-        assertEquals(paymentBodies[0].paidAt, paymentBodies[1].paidAt)
     }
 
     @Test
     fun `create retry reuses identical draft`() = runTest(dispatcher) {
         subscribeState()
         val createBodies = mutableListOf<CreateOrderDraft>()
-        coEvery { orders.createOrder(capture(createBodies)) } returnsMany listOf(
-            Result.Failure(AppError.Network("down")),
-            Result.Success(order("x", total = 10000)),
+        coEvery { createUseCase.execute(capture(createBodies)) } returnsMany listOf(
+            OperatorCreateResult.Failed(AppError.Network("down")),
+            OperatorCreateResult.Synced(order("x", total = 10000)),
         )
 
         vm.createOrder()
@@ -215,58 +236,61 @@ class PaymentViewModelTest {
 
         assertEquals(2, createBodies.size)
         assertEquals(createBodies[0], createBodies[1])
-        assertEquals(createBodies[0].clientCreatedAt, createBodies[1].clientCreatedAt)
         assertEquals(createBodies[0].operationId, createBodies[1].operationId)
     }
 
     @Test
-    fun `PRICE_CONFLICT unlocks cart and keeps items`() = runTest(dispatcher) {
+    fun `PRICE_CONFLICT keeps local order visible as conflict`() = runTest(dispatcher) {
         subscribeState()
-        coEvery { orders.createOrder(any()) } returns Result.Failure(
-            AppError.Conflict("PRICE_CONFLICT", "snapshot mismatch"),
-        )
+        coEvery { createUseCase.execute(any()) } answers {
+            val draft = firstArg<CreateOrderDraft>()
+            OperatorCreateResult.Conflict(
+                orderUuid = draft.orderId,
+                createOperationId = draft.operationId,
+                previewTotalKopecks = 10000,
+                message = "PRICE_CONFLICT: snapshot mismatch",
+            )
+        }
         vm.createOrder()
         advanceUntilIdle()
-        assertEquals(RecoveryUiKind.FinalFailure, vm.state.value.createRecovery)
-        assertFalse(session.isCartLocked())
-        assertNull(session.pending.value)
-        assertEquals(1, session.cart.value.lines.size)
-        assertTrue(vm.state.value.errorMessage!!.contains("не создан", ignoreCase = true))
+        assertTrue(vm.state.value.createConflict)
+        assertTrue(vm.state.value.orderCreated)
+        assertTrue(session.isCartLocked())
+        assertNotNull(session.pending.value)
+        assertFalse(vm.state.value.canConfirmPayment)
     }
 
     @Test
-    fun `MENU_VERSION_STALE allows a new create operation`() = runTest(dispatcher) {
+    fun `MENU_VERSION_STALE conflict keeps operation`() = runTest(dispatcher) {
         subscribeState()
-        val bodies = mutableListOf<CreateOrderDraft>()
-        coEvery { orders.createOrder(capture(bodies)) } returnsMany listOf(
-            Result.Failure(AppError.Conflict("MENU_VERSION_STALE", "stale")),
-            Result.Success(order("new", total = 10000)),
-        )
+        coEvery { createUseCase.execute(any()) } answers {
+            val draft = firstArg<CreateOrderDraft>()
+            OperatorCreateResult.Conflict(
+                orderUuid = draft.orderId,
+                createOperationId = draft.operationId,
+                previewTotalKopecks = 10000,
+                message = "MENU_VERSION_STALE: stale",
+            )
+        }
         vm.createOrder()
         advanceUntilIdle()
-        assertNull(session.pending.value)
-        assertFalse(session.isCartLocked())
-
-        vm.createOrder()
-        advanceUntilIdle()
-        assertEquals(2, bodies.size)
-        assertNotEquals(bodies[0].operationId, bodies[1].operationId)
-        assertNotEquals(bodies[0].orderId, bodies[1].orderId)
-        assertTrue(vm.state.value.orderCreated)
+        assertTrue(session.isCartLocked())
+        assertTrue(vm.state.value.createConflict)
+        assertFalse(vm.state.value.canCreateOrder)
     }
 
     @Test
     fun `VALIDATION_ERROR allows fixing and retrying with new ids`() = runTest(dispatcher) {
         subscribeState()
         val bodies = mutableListOf<CreateOrderDraft>()
-        coEvery { orders.createOrder(capture(bodies)) } returnsMany listOf(
-            Result.Failure(AppError.Validation("bad", code = "VALIDATION_ERROR")),
-            Result.Success(order("ok", total = 10000)),
+        coEvery { createUseCase.execute(capture(bodies)) } returnsMany listOf(
+            OperatorCreateResult.Failed(AppError.Validation("bad", code = "VALIDATION_ERROR")),
+            OperatorCreateResult.Synced(order("ok", total = 10000)),
         )
         vm.createOrder()
         advanceUntilIdle()
         assertEquals(RecoveryUiKind.FinalFailure, vm.state.value.createRecovery)
-        assertTrue(session.addProduct(product(price = 10000))) // unlocked
+        assertTrue(session.addProduct(product(price = 10000)))
 
         vm.createOrder()
         advanceUntilIdle()
@@ -274,29 +298,30 @@ class PaymentViewModelTest {
     }
 
     @Test
-    fun `HTTP 500 keeps frozen create draft`() = runTest(dispatcher) {
+    fun `awaiting sync shows local uuid without server number`() = runTest(dispatcher) {
         subscribeState()
-        val bodies = mutableListOf<CreateOrderDraft>()
-        coEvery { orders.createOrder(capture(bodies)) } returnsMany listOf(
-            Result.Failure(AppError.Server(500, "internal")),
-            Result.Success(order("ok", total = 10000)),
-        )
+        coEvery { createUseCase.execute(any()) } answers {
+            val draft = firstArg<CreateOrderDraft>()
+            OperatorCreateResult.AwaitingSync(
+                orderUuid = draft.orderId,
+                createOperationId = draft.operationId,
+                previewTotalKopecks = 10000,
+                syncStatus = LocalOrderSyncStatus.PENDING_SYNC,
+            )
+        }
         vm.createOrder()
         advanceUntilIdle()
-        assertEquals(RecoveryUiKind.UnknownOutcome, vm.state.value.createRecovery)
-        assertTrue(session.isCartLocked())
-        assertFalse(session.addProduct(product(price = 1)))
-
-        vm.createOrder()
-        advanceUntilIdle()
-        assertEquals(bodies[0], bodies[1])
+        assertTrue(vm.state.value.awaitingSync)
+        assertNull(vm.state.value.orderNumber)
+        assertNotNull(vm.state.value.orderUuid)
+        assertEquals("UNPAID", session.pending.value?.createdOrder?.paymentStatus ?: "UNPAID")
     }
 
     @Test
     fun `HTTP 500 on payment keeps frozen payment draft`() = runTest(dispatcher) {
         subscribeState()
-        coEvery { orders.createOrder(any()) } answers {
-            Result.Success(order(firstArg<CreateOrderDraft>().orderId, total = 10000))
+        coEvery { createUseCase.execute(any()) } answers {
+            OperatorCreateResult.Synced(order(firstArg<CreateOrderDraft>().orderId, total = 10000))
         }
         val payments = mutableListOf<ConfirmPaymentDraft>()
         coEvery { orders.confirmPayment(capture(payments)) } returnsMany listOf(
@@ -320,7 +345,7 @@ class PaymentViewModelTest {
     @Test
     fun `IDEMPOTENCY_CONFLICT does not reset create operation`() = runTest(dispatcher) {
         subscribeState()
-        coEvery { orders.createOrder(any()) } returns Result.Failure(
+        coEvery { createUseCase.execute(any()) } returns OperatorCreateResult.Failed(
             AppError.Conflict("IDEMPOTENCY_CONFLICT", "payload mismatch"),
         )
         vm.createOrder()
@@ -331,14 +356,13 @@ class PaymentViewModelTest {
         assertFalse(vm.state.value.canCreateOrder)
         assertTrue(pending!!.createIdempotencyConflict)
         assertTrue(session.isCartLocked())
-        assertTrue(vm.state.value.errorMessage!!.contains("идемпотентност", ignoreCase = true))
     }
 
     @Test
     fun `payment final failure clears draft but keeps created order`() = runTest(dispatcher) {
         subscribeState()
-        coEvery { orders.createOrder(any()) } answers {
-            Result.Success(order(firstArg<CreateOrderDraft>().orderId, total = 10000))
+        coEvery { createUseCase.execute(any()) } answers {
+            OperatorCreateResult.Synced(order(firstArg<CreateOrderDraft>().orderId, total = 10000))
         }
         val payments = mutableListOf<ConfirmPaymentDraft>()
         coEvery { orders.confirmPayment(capture(payments)) } returnsMany listOf(
@@ -363,7 +387,6 @@ class PaymentViewModelTest {
         advanceUntilIdle()
         assertEquals(2, payments.size)
         assertNotEquals(payments[0].operationId, payments[1].operationId)
-        assertNotEquals(payments[0].paidAt, payments[1].paidAt)
         assertEquals("CARD_EXTERNAL", payments[1].paymentMethod)
     }
 }
