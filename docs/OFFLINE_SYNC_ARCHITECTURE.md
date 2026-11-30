@@ -91,8 +91,8 @@ flowchart TB
 |-----------|-----------------|
 | **Room** | Единственное долговременное UI/state хранилище на устройстве |
 | **Repository** | Единая точка мутаций: пишет Room + Outbox; не вызывает «тихие» API из UI |
-| **SyncEngine** | Отправитель outbox через atomic claim; backoff; reconcile UNKNOWN; pull/catch-up |
-| **WorkManager SyncWorker** | Периодический/триггерный flush при Connectivity + после boot; конкурирует с SyncEngine только через claim |
+| **SyncEngine** | Отправитель outbox через process-wide mutex + atomic claim; backoff; reconcile UNKNOWN; pull/catch-up |
+| **WorkManager SyncWorker** | Периодический/триггерный flush при Connectivity + после boot; тот же mutex, без обхода |
 | **Kitchen WS client** | Уже есть: событие → REST refresh / enqueue pull (не мутации) |
 
 ---
@@ -200,8 +200,8 @@ stateDiagram-v2
   RETRY_WAIT --> IN_PROGRESS: atomic claim after backoff
   UNKNOWN_RESULT --> IN_PROGRESS: atomic claim identical retry
   IN_PROGRESS --> CONFIRMED: HTTP 2xx or idempotent replay
-  IN_PROGRESS --> RETRY_WAIT: Network / Timeout / 5xx (lease released)
-  IN_PROGRESS --> UNKNOWN_RESULT: ambiguous mid-flight / process death / lease expired*
+  IN_PROGRESS --> RETRY_WAIT: Network / Timeout / 5xx (lease cleared under mutex)
+  IN_PROGRESS --> UNKNOWN_RESULT: process death then lease recovery under mutex*
   UNKNOWN_RESULT --> CONFIRMED: reconcile sees server applied
   IN_PROGRESS --> CONFLICT: IDEMPOTENCY_CONFLICT / PRICE_CONFLICT / MENU_VERSION_STALE / ORDER_STATE_ERROR**
   CONFLICT --> FAILED_FINAL: operator abandons / unrecoverable
@@ -209,16 +209,16 @@ stateDiagram-v2
   CONFIRMED --> [*]
 ```
 
-\* При kill / lease expiry во время `IN_PROGRESS` операция переводится в `UNKNOWN_RESULT` (нельзя считать ни успехом, ни отказом). Recovery **не** меняет `operation_id` и `payload`.  
+\* Переход `IN_PROGRESS` → `UNKNOWN_RESULT` при recovery **только** под process-wide mutex (§5.4.2) и только когда нет активного HTTP владельца в этом процессе. Истечение `lease_until` **само по себе** не доказывает, что предыдущий HTTP завершился. Recovery **не** меняет `operation_id` и `payload`.  
 \*\* `ORDER_STATE_ERROR` для кухни: не auto-retry с тем же target, если сервер уже в другом состоянии — reconcile + UI.
 
-### 5.4. Атомарный claim и конкурентные SyncEngine / workers
+### 5.4. Атомарный claim, process-wide mutex и конкурентные исполнители
 
-На одном устройстве могут одновременно жить несколько исполнителей (foreground `SyncEngine`, `WorkManager SyncWorker`, повторный flush после reconnect). **Одна и та же outbox-строка не должна уходить в сеть двумя HTTP-запросами параллельно.**
+На одном устройстве могут одновременно жить несколько точек входа: foreground `SyncEngine`, `WorkManager SyncWorker`, reconnect-triggered flush, manual sync. **Одна и та же outbox-строка не должна уходить в сеть двумя параллельными HTTP-запросами.** Это обеспечивается **двумя** клиентскими механизмами (§5.4.6); lease alone для этого **недостаточен**.
 
 #### 5.4.1. Условный claim в Room transaction
 
-Claim — единственный путь `PENDING` / `RETRY_WAIT` / `UNKNOWN_RESULT` → `IN_PROGRESS`:
+Claim — единственный путь `PENDING` / `RETRY_WAIT` / `UNKNOWN_RESULT` → `IN_PROGRESS`. Выполняется **только** под владением process-wide mutex (§5.4.2):
 
 ```text
 BEGIN TRANSACTION;
@@ -230,72 +230,119 @@ BEGIN TRANSACTION;
       last_error = NULL
   WHERE operation_id = :id
     AND status IN ('PENDING', 'RETRY_WAIT', 'UNKNOWN_RESULT')
-    AND (lease_until IS NULL OR lease_until < :now)
     AND (next_retry_at IS NULL OR next_retry_at <= :now)
     AND dependency_satisfied(:depends_on_operation_id);
   -- dependency_satisfied: depends_on IS NULL OR depends_on.status = CONFIRMED
 COMMIT;
 ```
 
-- Успех: `rowsAffected == 1` → executor владеет операцией до завершения HTTP или истечения lease.
+- Успех: `rowsAffected == 1` → executor владеет claim; далее HTTP **под тем же mutex**.
 - Неудача: `rowsAffected == 0` → **второй исполнитель пропускает** эту операцию (уже claimed / не готов / зависимость не закрыта) и берёт следующую кандидатку.
 
-Room/SQLite serializes writers; условный `UPDATE … WHERE status IN (…) AND lease expired` даёт **ровно одного** владельца без отдельного lock-сервиса.
+**Гарантия atomic claim:** два executor'а не могут одновременно получить одну outbox-строку (`rowsAffected` максимум 1). Это **не** заменяет mutex на время HTTP.
 
-#### 5.4.2. Lease
+#### 5.4.2. Process-wide mutex (обязательный)
 
-| Поле | Правило |
-|------|---------|
-| `lease_until` | `claimed_at + lease_duration` (рекомендация MVP: 60–120 с; ≥ HTTP client timeout) |
-| `claimed_by` | Идентификатор executor; для диагностики, не для auth |
-| Продление | Опционально heartbeat lease во время длинного запроса; MVP может обойтись одной длительностью ≥ timeout |
-| Активный lease | Другой executor **не** claim-ит, пока `lease_until >= now` и status = `IN_PROGRESS` |
+Все точки входа в синхронизацию используют **один** process-wide mutex (например `Mutex` / single-thread sync dispatcher / exclusive `SyncGate`):
 
-#### 5.4.3. Recovery зависших `IN_PROGRESS`
-
-| Событие | Действие |
-|---------|----------|
-| Lease истёк, процесс мог умереть mid-request | Transaction: `IN_PROGRESS` + `lease_until < now` → `UNKNOWN_RESULT`; очистить `claimed_by` / `lease_until`; **не** трогать `operation_id`, `payload`, `payload_hash` |
-| Следующий flush | Claim из `UNKNOWN_RESULT` → identical retry (тот же body) |
-| Закрытие приложения mid-request | После cold start lease либо ещё валиден (ждём), либо истёк → `UNKNOWN_RESULT` → identical retry / reconcile |
-| Перезагрузка планшета | Room durable; все `IN_PROGRESS` с просроченным lease → `UNKNOWN_RESULT` на старте SyncEngine; SyncWorker на boot |
-
-**Запрещено при recovery:** mint нового `operation_id`, пересборка payload, silent drop операции.
-
-#### 5.4.4. Поведение второго исполнителя
+| Правило | Смысл |
+|---------|--------|
+| Единый lock | SyncEngine, WorkManager SyncWorker, foreground flush, reconnect flush, manual sync — **один** механизм |
+| Обход запрещён | Прямой push outbox в обход mutex **запрещён** |
+| Hold across HTTP | Пока HTTP-запрос операции выполняется, mutex **не** освобождается |
+| Release after persist | После завершения HTTP результат фиксируется в Room, затем mutex отпускается |
+| Process death | Mutex освобождается ОС; после нового запуска разрешён recovery просроченных `IN_PROGRESS` |
 
 ```mermaid
 flowchart TD
-  A[Executor B picks candidate] --> B{Atomic claim UPDATE}
-  B -->|rows=1| C[Send REST with frozen payload]
-  B -->|rows=0| D[Skip: claimed / lease active / deps]
-  D --> E[Next candidate or idle]
-  C --> F{HTTP outcome}
-  F -->|2xx / idempotent| G[CONFIRMED; clear lease]
-  F -->|retryable| H[RETRY_WAIT or UNKNOWN_RESULT; clear lease]
-  F -->|conflict 4xx| I[CONFLICT; clear lease]
+  A[Sync entry: WM / foreground / reconnect / manual] --> B{Acquire process-wide mutex}
+  B -->|busy| C[Wait or exit: no parallel send/recovery]
+  B -->|acquired| D[Optional: recover stale IN_PROGRESS]
+  D --> E[Atomic Room claim candidate]
+  E -->|rows=0| F[Next candidate or release mutex]
+  E -->|rows=1| G[HTTP with frozen payload]
+  G --> H[Persist outcome in Room]
+  H --> I[Release mutex]
 ```
 
-#### 5.4.5. Согласованность со stateDiagram (§5.3)
+Пока mutex удерживается владельцем с активным HTTP, другой executor **не** может:
+- запустить recovery `IN_PROGRESS` → `UNKNOWN_RESULT`;
+- claim и повторно отправить тот же `operation_id`.
 
-Допустимые входы в `IN_PROGRESS`: только через atomic claim из `PENDING` | `RETRY_WAIT` | `UNKNOWN_RESULT`.  
+#### 5.4.3. Lease (диагностика и crash recovery, не sole lock)
+
+| Поле | Правило |
+|------|---------|
+| `lease_until` | `claimed_at + lease_duration`; **должен быть согласован** с HTTP client timeout (lease ≥ timeout) |
+| `claimed_by` | Id владельца claim; диагностика + определение, кто держит/держал операцию |
+| Продление | Для долгих запросов — продление lease **под mutex**, пока HTTP ещё идёт |
+| Истечение lease | **Не** означает, что предыдущий HTTP завершился; внутри живого процесса recovery по expiry **запрещён** без mutex и при активном send |
+
+**Антипаттерн (запрещён):** «lease истёк → сразу `UNKNOWN_RESULT` → второй executor шлёт тот же `operation_id`», пока первый HTTP ещё может быть in-flight в том же процессе.
+
+#### 5.4.4. Recovery зависших `IN_PROGRESS`
+
+Recovery просроченного `IN_PROGRESS` выполняется **только** при владении process-wide mutex и только когда в этом процессе нет активного HTTP для данной операции (после process death / cold start это всегда так).
+
+| Событие | Действие |
+|---------|----------|
+| Аварийное завершение процесса | Mutex сброшен ОС; после нового запуска под mutex: `IN_PROGRESS` + `lease_until < now` → `UNKNOWN_RESULT`; очистить `claimed_by` / `lease_until`; **не** трогать `operation_id`, `payload`, `payload_hash` |
+| Следующий flush (под mutex) | Claim из `UNKNOWN_RESULT` → identical retry (тот же body) |
+| Закрытие приложения mid-request | После cold start: recovery под mutex → `UNKNOWN_RESULT` → identical retry / reconcile |
+| Перезагрузка планшета | Room durable; stale `IN_PROGRESS` → `UNKNOWN_RESULT` на старте под mutex; SyncWorker на boot через тот же gate |
+| Lease истёк, процесс жив, HTTP ещё идёт | Recovery **не** выполняется; владелец держит mutex; при необходимости продлевает lease |
+
+**Запрещено при recovery:** mint нового `operation_id`, пересборка payload, silent drop операции, recovery в обход mutex.
+
+#### 5.4.5. Поведение второго исполнителя
+
+```mermaid
+flowchart TD
+  A[Executor B wants flush] --> M{Process-wide mutex free?}
+  M -->|no| W[Wait / skip: cannot recover or send]
+  M -->|yes acquire| B{Atomic claim UPDATE}
+  B -->|rows=1| C[Send REST under mutex]
+  B -->|rows=0| D[Skip: already claimed / deps]
+  D --> E[Next candidate or release]
+  C --> F{HTTP outcome}
+  F -->|2xx / idempotent| G[CONFIRMED; clear lease; release mutex]
+  F -->|retryable| H[RETRY_WAIT or UNKNOWN_RESULT; clear lease; release mutex]
+  F -->|conflict 4xx| I[CONFLICT; clear lease; release mutex]
+```
+
+#### 5.4.6. Границы гарантий
+
+| # | Механизм | Что гарантирует | Чего **не** гарантирует |
+|---|----------|-----------------|-------------------------|
+| 1 | **Atomic Room claim** | Два executor'а не получают одну outbox-строку одновременно (`rowsAffected ≤ 1`) | Что HTTP первого уже закончился, если кто-то смотрит только на `lease_until` |
+| 2 | **Process-wide mutex** | Внутри процесса нет параллельного send одной op и нет recovery, пока предыдущий HTTP ещё выполняется; все entry points через один lock | Защиту после kill процесса (тогда нужен lease + identical retry) |
+| 3 | **Lease + `claimed_by`** | Crash/boot recovery эвристика; диагностика владельца; согласованность с timeout / продление | Само по себе отсутствие параллельных HTTP при живом процессе |
+| 4 | **Server idempotency** | Повтор с тем же `operation_id`+payload не даёт второго бизнес-эффекта | Замену клиентской блокировки; не оправдывает параллельные in-flight запросы |
+
+**Не заявлять:** что одного lease достаточно, чтобы исключить параллельные HTTP.  
+**Заявлять:** Room claim + process-wide mutex на клиенте; серверная идемпотентность — последний рубеж, не замена клиентской блокировки.
+
+#### 5.4.7. Согласованность со stateDiagram (§5.3)
+
+Допустимые входы в `IN_PROGRESS`: только через atomic claim (под mutex) из `PENDING` | `RETRY_WAIT` | `UNKNOWN_RESULT`.  
 Прямой переход `CONFIRMED` / `CONFLICT` / `FAILED_FINAL` → `IN_PROGRESS` **запрещён**.  
-Параллельный claim одной операции двумя workers **невозможен** при корректном `WHERE`.
+`IN_PROGRESS` → `UNKNOWN_RESULT` при recovery — только под mutex после process death / cold start (не по «голому» lease expiry при живом send).
 
 ### 5.5. Поведение при сбоях
 
 | Событие | Поведение |
 |---------|-----------|
-| Закрытие приложения mid-request | После cold start: lease recovery → `UNKNOWN_RESULT` → identical retry или reconcile |
-| Перезагрузка планшета | Outbox durable в Room; SyncWorker на boot; stale `IN_PROGRESS` → `UNKNOWN_RESULT` |
+| Закрытие приложения mid-request | После cold start под mutex: lease recovery → `UNKNOWN_RESULT` → identical retry или reconcile |
+| Перезагрузка планшета | Outbox durable; SyncWorker на boot через mutex; stale `IN_PROGRESS` → `UNKNOWN_RESULT` |
 | Нет сети | Остаётся `PENDING`/`RETRY_WAIT`; UI показывает pending count |
-| Timeout / 5xx | `UNKNOWN_RESULT` или `RETRY_WAIT`; **тот же** operation_id/payload; lease сбрасывается |
+| Timeout / 5xx | `UNKNOWN_RESULT` или `RETRY_WAIT`; **тот же** operation_id/payload; lease сбрасывается; затем release mutex |
 | HTTP 4xx Validation | `CONFLICT`/`FAILED_FINAL` по коду; **не** крутить бесконечно |
 | `PRICE_CONFLICT` / `MENU_VERSION_STALE` | `CONFLICT`; заказ локально виден; оператор обновляет меню / подтверждает политику |
 | `IDEMPOTENCY_CONFLICT` | `CONFLICT`; **не** генерировать новый UUID автоматически |
 | Повтор идентичного запроса | Сервер возвращает cached/idempotent 200 → `CONFIRMED` |
 | Payment до create ACK | Запрещено: dependency edge `CONFIRM_PAYMENT.depends_on = ORDER_CREATE` |
-| Два worker на одну op | Второй получает `rowsAffected=0` и пропускает |
+| Два worker на одну op (живой процесс) | Второй ждёт/пропускает mutex; claim `rowsAffected=0` если уже claimed |
+| Lease истёк при живом HTTP | Recovery **не** запускается; mutex удерживается отправителем |
 
 ### 5.6. Совместимость с текущей идемпотентностью
 
@@ -440,7 +487,7 @@ flowchart TD
 2. **`ORDER_CONFIRM_PAYMENT` не отправляется** до `ORDER_CREATE` → `CONFIRMED` (dependency edge обязательна).
 3. **Один заказ — последовательно:** все outbox-ops с одним `entity_id` = order UUID обрабатываются строго по цепочке зависимостей / `created_at` (create → payment; не параллелить create и payment одного заказа).
 4. **Независимые операции — параллельно:** разные заказы и `KITCHEN_ITEM_STATUS` по разным `item_id` могут claim-иться и уходить в сеть одновременно разными executors (в пределах лимита concurrency).
-5. **Одна операция — один отправитель:** atomic claim (§5.4); два worker instances **не** шлют один и тот же `operation_id` параллельно.
+5. **Одна операция — один отправитель:** process-wide mutex + atomic claim (§5.4); два worker instances **не** шлют один и тот же `operation_id` параллельно.
 6. Kitchen ops на кухонном планшете независимы от operator create на другом устройстве; на одном device — claim + FIFO/`created_at`.
 
 ```mermaid
@@ -580,7 +627,7 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 | 6 | Clock skew `client_created_at` / `paid_at` | Хранить frozen ISO strings; сервер уже парсит |
 | 7 | Multi-operator devices | Вне текущего MVP железа; архитектура UUID это допускает |
 | 8 | Нужен ли pull menu version watermark отдельным endpoint? | Пока достаточно `GET /api/v1/menu/categories/` + `GET /api/v1/menu/products/` и/или snapshot `GET /api/v1/menu/` |
-| 9 | Длительность outbox lease vs HTTP timeout | Lease ≥ client call timeout; уточнить при 6.6 WorkManager |
+| 9 | Длительность outbox lease vs HTTP timeout | Lease ≥ client call timeout; продление lease под mutex для долгих запросов; уточнить при 6.6 |
 
 ---
 
@@ -591,8 +638,8 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 | Совместимость с текущим Android Foundation / Operator / Kitchen | Да: outbox использует те же DTO/UUID |
 | Не нарушает серверную идемпотентность | Да: те же operation_id + payload |
 | Не меняет серверные цены задним числом | Да: CONFLICT path, no silent accept |
-| Не теряет операции при перезапуске | Да: Room outbox (to-be) + lease → UNKNOWN identical retry |
-| Одна op не шлётся двумя workers | Да: atomic claim + lease (§5.4) |
+| Не теряет операции при перезапуске | Да: Room outbox (to-be) + mutex-gated lease recovery → UNKNOWN identical retry |
+| Одна op не шлётся двумя workers | Да: process-wide mutex + atomic claim (§5.4); lease alone недостаточна |
 | Масштаб станций / планшетов | Да: station-scoped kitchen; server fan-out |
 | Backend/API не меняются на 6.1 | Да: docs only |
 
