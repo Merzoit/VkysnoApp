@@ -132,9 +132,10 @@ X-Device-Token: <device_token>
 ### Правила видимости в GET-меню
 
 - Категория: только `is_active=true`.
-- Блюдо: только `is_active=true` **и** `is_available=true`.
+- Блюдо: только `is_active=true` **и** `is_available=true` **и** категория активна (`category.is_active=true`).
 - Сортировка: `sort_order`, затем `name`.
 - `price` — целое число в **минимальных денежных единицах** (копейки), не float.
+- `GET /menu/products/?category=<uuid>` для неактивной категории возвращает пустой список.
 
 ### Пример `GET /api/v1/menu/`
 

@@ -169,6 +169,58 @@ def test_products_filter_by_category(operator_client, stations):
     assert [p["name"] for p in items] == ["A1"]
 
 
+def _product_list_names(response) -> list[str]:
+    data = response.json()
+    items = data["results"] if isinstance(data, dict) and "results" in data else data
+    return [p["name"] for p in items]
+
+
+@pytest.mark.django_db
+def test_products_list_excludes_inactive_category(operator_client, stations):
+    active = MenuCategory.objects.create(name="Active Cat", sort_order=1, is_active=True)
+    inactive = MenuCategory.objects.create(name="Inactive Cat", sort_order=2, is_active=False)
+    Product.objects.create(
+        category=active,
+        name="From Active",
+        price=100,
+        kitchen_station=stations["HOT"],
+        is_active=True,
+        is_available=True,
+        sort_order=1,
+    )
+    Product.objects.create(
+        category=inactive,
+        name="From Inactive",
+        price=100,
+        kitchen_station=stations["COLD"],
+        is_active=True,
+        is_available=True,
+        sort_order=1,
+    )
+
+    response = operator_client.get("/api/v1/menu/products/")
+    assert response.status_code == 200
+    assert _product_list_names(response) == ["From Active"]
+
+
+@pytest.mark.django_db
+def test_products_filter_inactive_category_returns_empty(operator_client, stations):
+    inactive = MenuCategory.objects.create(name="Hidden Cat", sort_order=1, is_active=False)
+    Product.objects.create(
+        category=inactive,
+        name="Hidden Dish",
+        price=200,
+        kitchen_station=stations["GRILL"],
+        is_active=True,
+        is_available=True,
+        sort_order=1,
+    )
+
+    response = operator_client.get(f"/api/v1/menu/products/?category={inactive.id}")
+    assert response.status_code == 200
+    assert _product_list_names(response) == []
+
+
 @pytest.mark.django_db
 def test_menu_requires_auth(stations):
     MenuCategory.objects.create(name="X")

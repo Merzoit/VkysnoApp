@@ -16,9 +16,11 @@ from apps.menu.serializers import (
 
 
 def _catalog_products_qs():
-    return Product.objects.filter(is_active=True, is_available=True).select_related(
-        "kitchen_station", "category"
-    )
+    return Product.objects.filter(
+        is_active=True,
+        is_available=True,
+        category__is_active=True,
+    ).select_related("kitchen_station", "category")
 
 
 class MenuSnapshotView(APIView):
