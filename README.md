@@ -13,7 +13,7 @@
 
 ## Текущий статус
 
-**Kitchen API foundation:** позиции по станции HOT/COLD/GRILL, статусы приготовления, пересчёт cooking_status.  
+**Kitchen realtime foundation:** WebSocket `/ws/v1/kitchen/` + REST kitchen API (станции HOT/COLD/GRILL).  
 Ранее: Orders foundation, menu foundation, этап 0–1 + hardening.
 
 Спецификация: `PROJECT_SPEC.md` **v2.2**
@@ -65,6 +65,7 @@ API (`web`) слушает `0.0.0.0:8000` — доступен планшета�
 | `GET /api/v1/kitchen/orders/` | Позиции станции устройства (KITCHEN) |
 | `GET /api/v1/kitchen/items/{id}/` | Детали позиции |
 | `POST /api/v1/kitchen/items/{id}/status/` | Смена статуса позиции |
+| `WS /ws/v1/kitchen/` | Уведомления кухни (Device headers + Origin) |
 | `/admin/` | Django admin (меню, заказы, audit) |
 
 Цены и суммы заказов в API — **целые копейки** (например `35000` = 350.00 ₽).

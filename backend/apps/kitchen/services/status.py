@@ -190,6 +190,11 @@ class KitchenStatusService:
                         actor_user=user,
                         actor_device=device,
                     )
+                    from apps.kitchen.realtime.publisher import KitchenRealtimePublisher
+
+                    KitchenRealtimePublisher().schedule_item_status_changed(
+                        order=order, item=item
+                    )
 
                 KitchenStatusIdempotencyReceipt.objects.create(
                     operation_id=operation_id,

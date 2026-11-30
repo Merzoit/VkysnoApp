@@ -1,3 +1,5 @@
-"""WebSocket URL routing — sync consumers arrive in later stages."""
+"""WebSocket URL routing."""
 
-websocket_urlpatterns: list = []
+from apps.kitchen.realtime.routing import websocket_urlpatterns
+
+__all__ = ["websocket_urlpatterns"]

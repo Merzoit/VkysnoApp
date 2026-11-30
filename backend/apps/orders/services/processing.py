@@ -142,15 +142,21 @@ class OrderProcessingService:
                     actor_user=user,
                     actor_device=device,
                 )
-                return (
+                created = (
                     Order.objects.select_related(
                         "created_by_user",
                         "created_by_device",
                         "payment_confirmed_by",
                     )
-                    .prefetch_related("items", "events")
+                    .prefetch_related("items__kitchen_station", "events")
                     .get(pk=order.pk)
                 )
+                from apps.kitchen.realtime.publisher import KitchenRealtimePublisher
+
+                KitchenRealtimePublisher().schedule_items_created(
+                    created, list(created.items.all())
+                )
+                return created
         except IntegrityError:
             existing = self._find_existing(command.order_id, command.operation_id)
             if existing is None:

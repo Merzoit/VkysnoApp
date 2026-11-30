@@ -351,9 +351,38 @@ Reuse `operation_id` с другим `item_id`/`status` → `409 IDEMPOTENCY_CON
 
 ---
 
-## 11. WebSocket
+## 11. WebSocket (kitchen foundation)
+
+**URL:** `ws://<server-ip>:8000/ws/v1/kitchen/`
+
+**Auth (handshake headers only):**
+```http
+Origin: http://<server-host>
+X-Device-Id: <device_uuid>
+X-Device-Token: <device_token>
+```
+Токены в query string **запрещены**. Origin проверяется (`AllowedHostsOriginValidator` / `DJANGO_ALLOWED_HOSTS`).
+
+Только **KITCHEN** device с активным token и назначенной `KitchenStation`. Подписка только на `kitchen_station_{station_id}` своей станции.
+
+**После connect:** сервер шлёт `connection.ready`; клиент обязан сделать REST `GET /api/v1/kitchen/orders/` для восстановления состояния. WebSocket = уведомления; REST = источник истины (best-effort delivery, без replay).
+
+**Клиент → сервер:** только `{"type":"ping"}` → `{"type":"pong"}`. Смена статусов через WS запрещена.
+
+**Сервер → клиент:**
+- `kitchen.items.created` — позиции заказа для этой станции
+- `kitchen.item.status_changed` — факт смены статуса (не no-op)
+
+События публикуются через `transaction.on_commit`; сбой Redis не откатывает REST-операции.
+
+*Клиенты без custom headers (некоторые mobile WS stacks): планируется краткоживущий one-time WebSocket ticket — не реализуется в этом этапе; не использовать URL-токены.*
+
+---
+
+## 11b. WebSocket (sync — позже)
 
 `ws://<server>/ws/sync/` с device auth.  
+
 Catch-up через pull обязателен после reconnect.
 
 ---
