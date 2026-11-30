@@ -91,8 +91,8 @@ flowchart TB
 |-----------|-----------------|
 | **Room** | Единственное долговременное UI/state хранилище на устройстве |
 | **Repository** | Единая точка мутаций: пишет Room + Outbox; не вызывает «тихие» API из UI |
-| **SyncEngine** | Единственный отправитель outbox; backoff; reconcile UNKNOWN; pull/catch-up |
-| **WorkManager SyncWorker** | Периодический/триггерный flush при Connectivity + после boot |
+| **SyncEngine** | Отправитель outbox через atomic claim; backoff; reconcile UNKNOWN; pull/catch-up |
+| **WorkManager SyncWorker** | Периодический/триггерный flush при Connectivity + после boot; конкурирует с SyncEngine только через claim |
 | **Kitchen WS client** | Уже есть: событие → REST refresh / enqueue pull (не мутации) |
 
 ---
@@ -177,6 +177,9 @@ kitchen_pending_durable       -- optional mirror of KitchenPendingOps for crash 
 | `last_error` | code + message |
 | `server_result` | JSON cached success body (для offline UI после ACK) |
 | `depends_on_operation_id` | nullable — ordering (payment after create) |
+| `claimed_at` | nullable Instant; момент успешного claim |
+| `claimed_by` | nullable string; id worker/executor (SyncWorker UUID / process tag) |
+| `lease_until` | nullable Instant; до этого момента другой executor не может claim |
 
 ### 5.2. Типы операций (MVP sync)
 
@@ -193,12 +196,12 @@ kitchen_pending_durable       -- optional mirror of KitchenPendingOps for crash 
 ```mermaid
 stateDiagram-v2
   [*] --> PENDING: local commit
-  PENDING --> IN_PROGRESS: SyncEngine claims
+  PENDING --> IN_PROGRESS: atomic claim
+  RETRY_WAIT --> IN_PROGRESS: atomic claim after backoff
+  UNKNOWN_RESULT --> IN_PROGRESS: atomic claim identical retry
   IN_PROGRESS --> CONFIRMED: HTTP 2xx or idempotent replay
-  IN_PROGRESS --> RETRY_WAIT: Network / Timeout / 5xx
-  IN_PROGRESS --> UNKNOWN_RESULT: ambiguous mid-flight + process death*
-  RETRY_WAIT --> IN_PROGRESS: backoff elapsed
-  UNKNOWN_RESULT --> IN_PROGRESS: identical retry
+  IN_PROGRESS --> RETRY_WAIT: Network / Timeout / 5xx (lease released)
+  IN_PROGRESS --> UNKNOWN_RESULT: ambiguous mid-flight / process death / lease expired*
   UNKNOWN_RESULT --> CONFIRMED: reconcile sees server applied
   IN_PROGRESS --> CONFLICT: IDEMPOTENCY_CONFLICT / PRICE_CONFLICT / MENU_VERSION_STALE / ORDER_STATE_ERROR**
   CONFLICT --> FAILED_FINAL: operator abandons / unrecoverable
@@ -206,24 +209,95 @@ stateDiagram-v2
   CONFIRMED --> [*]
 ```
 
-\* При kill во время `IN_PROGRESS` после reboot операция поднимается как `UNKNOWN_RESULT` (нельзя считать ни успехом, ни отказом).  
+\* При kill / lease expiry во время `IN_PROGRESS` операция переводится в `UNKNOWN_RESULT` (нельзя считать ни успехом, ни отказом). Recovery **не** меняет `operation_id` и `payload`.  
 \*\* `ORDER_STATE_ERROR` для кухни: не auto-retry с тем же target, если сервер уже в другом состоянии — reconcile + UI.
 
-### 5.4. Поведение при сбоях
+### 5.4. Атомарный claim и конкурентные SyncEngine / workers
+
+На одном устройстве могут одновременно жить несколько исполнителей (foreground `SyncEngine`, `WorkManager SyncWorker`, повторный flush после reconnect). **Одна и та же outbox-строка не должна уходить в сеть двумя HTTP-запросами параллельно.**
+
+#### 5.4.1. Условный claim в Room transaction
+
+Claim — единственный путь `PENDING` / `RETRY_WAIT` / `UNKNOWN_RESULT` → `IN_PROGRESS`:
+
+```text
+BEGIN TRANSACTION;
+  UPDATE outbox_operation
+  SET status = 'IN_PROGRESS',
+      claimed_at = :now,
+      claimed_by = :executor_id,
+      lease_until = :now + :lease_duration,
+      last_error = NULL
+  WHERE operation_id = :id
+    AND status IN ('PENDING', 'RETRY_WAIT', 'UNKNOWN_RESULT')
+    AND (lease_until IS NULL OR lease_until < :now)
+    AND (next_retry_at IS NULL OR next_retry_at <= :now)
+    AND dependency_satisfied(:depends_on_operation_id);
+  -- dependency_satisfied: depends_on IS NULL OR depends_on.status = CONFIRMED
+COMMIT;
+```
+
+- Успех: `rowsAffected == 1` → executor владеет операцией до завершения HTTP или истечения lease.
+- Неудача: `rowsAffected == 0` → **второй исполнитель пропускает** эту операцию (уже claimed / не готов / зависимость не закрыта) и берёт следующую кандидатку.
+
+Room/SQLite serializes writers; условный `UPDATE … WHERE status IN (…) AND lease expired` даёт **ровно одного** владельца без отдельного lock-сервиса.
+
+#### 5.4.2. Lease
+
+| Поле | Правило |
+|------|---------|
+| `lease_until` | `claimed_at + lease_duration` (рекомендация MVP: 60–120 с; ≥ HTTP client timeout) |
+| `claimed_by` | Идентификатор executor; для диагностики, не для auth |
+| Продление | Опционально heartbeat lease во время длинного запроса; MVP может обойтись одной длительностью ≥ timeout |
+| Активный lease | Другой executor **не** claim-ит, пока `lease_until >= now` и status = `IN_PROGRESS` |
+
+#### 5.4.3. Recovery зависших `IN_PROGRESS`
+
+| Событие | Действие |
+|---------|----------|
+| Lease истёк, процесс мог умереть mid-request | Transaction: `IN_PROGRESS` + `lease_until < now` → `UNKNOWN_RESULT`; очистить `claimed_by` / `lease_until`; **не** трогать `operation_id`, `payload`, `payload_hash` |
+| Следующий flush | Claim из `UNKNOWN_RESULT` → identical retry (тот же body) |
+| Закрытие приложения mid-request | После cold start lease либо ещё валиден (ждём), либо истёк → `UNKNOWN_RESULT` → identical retry / reconcile |
+| Перезагрузка планшета | Room durable; все `IN_PROGRESS` с просроченным lease → `UNKNOWN_RESULT` на старте SyncEngine; SyncWorker на boot |
+
+**Запрещено при recovery:** mint нового `operation_id`, пересборка payload, silent drop операции.
+
+#### 5.4.4. Поведение второго исполнителя
+
+```mermaid
+flowchart TD
+  A[Executor B picks candidate] --> B{Atomic claim UPDATE}
+  B -->|rows=1| C[Send REST with frozen payload]
+  B -->|rows=0| D[Skip: claimed / lease active / deps]
+  D --> E[Next candidate or idle]
+  C --> F{HTTP outcome}
+  F -->|2xx / idempotent| G[CONFIRMED; clear lease]
+  F -->|retryable| H[RETRY_WAIT or UNKNOWN_RESULT; clear lease]
+  F -->|conflict 4xx| I[CONFLICT; clear lease]
+```
+
+#### 5.4.5. Согласованность со stateDiagram (§5.3)
+
+Допустимые входы в `IN_PROGRESS`: только через atomic claim из `PENDING` | `RETRY_WAIT` | `UNKNOWN_RESULT`.  
+Прямой переход `CONFIRMED` / `CONFLICT` / `FAILED_FINAL` → `IN_PROGRESS` **запрещён**.  
+Параллельный claim одной операции двумя workers **невозможен** при корректном `WHERE`.
+
+### 5.5. Поведение при сбоях
 
 | Событие | Поведение |
 |---------|-----------|
-| Закрытие приложения mid-request | После cold start: op `IN_PROGRESS`/`UNKNOWN_RESULT` → identical retry или reconcile |
-| Перезагрузка планшета | Outbox durable в Room; SyncWorker на boot |
+| Закрытие приложения mid-request | После cold start: lease recovery → `UNKNOWN_RESULT` → identical retry или reconcile |
+| Перезагрузка планшета | Outbox durable в Room; SyncWorker на boot; stale `IN_PROGRESS` → `UNKNOWN_RESULT` |
 | Нет сети | Остаётся `PENDING`/`RETRY_WAIT`; UI показывает pending count |
-| Timeout / 5xx | `UNKNOWN_RESULT` или `RETRY_WAIT`; **тот же** operation_id/payload |
+| Timeout / 5xx | `UNKNOWN_RESULT` или `RETRY_WAIT`; **тот же** operation_id/payload; lease сбрасывается |
 | HTTP 4xx Validation | `CONFLICT`/`FAILED_FINAL` по коду; **не** крутить бесконечно |
 | `PRICE_CONFLICT` / `MENU_VERSION_STALE` | `CONFLICT`; заказ локально виден; оператор обновляет меню / подтверждает политику |
 | `IDEMPOTENCY_CONFLICT` | `CONFLICT`; **не** генерировать новый UUID автоматически |
 | Повтор идентичного запроса | Сервер возвращает cached/idempotent 200 → `CONFIRMED` |
 | Payment до create ACK | Запрещено: dependency edge `CONFIRM_PAYMENT.depends_on = ORDER_CREATE` |
+| Два worker на одну op | Второй получает `rowsAffected=0` и пропускает |
 
-### 5.5. Совместимость с текущей идемпотентностью
+### 5.6. Совместимость с текущей идемпотентностью
 
 | Серверный механизм | Клиентский outbox |
 |--------------------|-------------------|
@@ -360,12 +434,28 @@ flowchart TD
 | Kitchen WS event | pull/refresh kitchen (не замена outbox) |
 | Manual «Синхронизировать» | flush + pull |
 
-### 8.2. Порядок отправки
+### 8.2. Порядок отправки и зависимости
 
-1. Топологическая сортировка по `depends_on_operation_id`.
-2. FIFO внутри одного entity при равных зависимостях.
-3. **Не** отправлять `CONFIRM_PAYMENT` до `ORDER_CREATE` CONFIRMED.
-4. Kitchen ops независимы от operator create (разные устройства), но на одном device — по `created_at`.
+1. **Топология:** операция с `depends_on_operation_id` claim-ится только если зависимость в `CONFIRMED`.
+2. **`ORDER_CONFIRM_PAYMENT` не отправляется** до `ORDER_CREATE` → `CONFIRMED` (dependency edge обязательна).
+3. **Один заказ — последовательно:** все outbox-ops с одним `entity_id` = order UUID обрабатываются строго по цепочке зависимостей / `created_at` (create → payment; не параллелить create и payment одного заказа).
+4. **Независимые операции — параллельно:** разные заказы и `KITCHEN_ITEM_STATUS` по разным `item_id` могут claim-иться и уходить в сеть одновременно разными executors (в пределах лимита concurrency).
+5. **Одна операция — один отправитель:** atomic claim (§5.4); два worker instances **не** шлют один и тот же `operation_id` параллельно.
+6. Kitchen ops на кухонном планшете независимы от operator create на другом устройстве; на одном device — claim + FIFO/`created_at`.
+
+```mermaid
+flowchart LR
+  subgraph OrderA [Order A — sequential]
+    C1[ORDER_CREATE] --> P1[CONFIRM_PAYMENT]
+  end
+  subgraph OrderB [Order B — parallel to A]
+    C2[ORDER_CREATE]
+  end
+  subgraph Kitchen [Independent items]
+    K1[ITEM_STATUS i1]
+    K2[ITEM_STATUS i2]
+  end
+```
 
 ### 8.3. Batch vs single
 
@@ -376,7 +466,7 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 
 **Сейчас:** kitchen pull = `GET /kitchen/orders/` (+ status filters); operator orders list существует, но не используется как event log.  
 **Целевое (после backend sync stage):** `server_events` + cursor `after_seq` как в `SYNC.md`.  
-**До появления event log:** SyncEngine делает REST snapshots (menu, kitchen board, order by id).
+**До появления event log:** SyncEngine делает REST snapshots (`GET /api/v1/menu/categories/` + `GET /api/v1/menu/products/` и/или `GET /api/v1/menu/`, kitchen board, order by id).
 
 ### 8.5. Несколько планшетов
 
@@ -399,13 +489,33 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 
 ### 9.1. Использовать как есть (не менять на 6.1)
 
+Проверено по `backend/apps/*/urls.py` и `config/routing.py` (не выдуманные paths):
+
+**Orders** (`apps/orders/urls.py`):
 - `POST /api/v1/orders/`
-- `POST /api/v1/orders/{id}/confirm-payment/`
+- `GET /api/v1/orders/{order_id}/`
+- `POST /api/v1/orders/{order_id}/cancel/`
+- `POST /api/v1/orders/{order_id}/confirm-payment/`
+
+**Kitchen** (`apps/kitchen/urls.py`):
 - `GET /api/v1/kitchen/orders/`
-- `GET /api/v1/kitchen/items/{id}/`
-- `POST /api/v1/kitchen/items/{id}/status/`
-- `GET /api/v1/menu/`
+- `GET /api/v1/kitchen/items/{item_id}/`
+- `POST /api/v1/kitchen/items/{item_id}/status/`
+
+**Menu** (`apps/menu/urls.py`) — для локального кэша SyncEngine:
+- `GET /api/v1/menu/categories/`
+- `GET /api/v1/menu/products/`
+- `GET /api/v1/menu/` — snapshot (categories + nested products); **существует** в backend и сейчас используется Android `VkysnoApi`
+- `GET /api/v1/menu/stations/`
+
+**Devices / Auth** (уже в Foundation; sync не меняет):
+- `POST /api/v1/devices/pair/`, `POST /api/v1/devices/heartbeat/`, …
+- `POST /api/v1/auth/login/`, `POST /api/v1/auth/refresh/`, …
+
+**WebSocket** (`apps/kitchen/realtime/routing.py`):
 - `ws/v1/kitchen/`
+
+Рекомендация для Room menu cache: заполнять из `categories/` + `products/` (явное разделение сущностей §4.2) либо атомарно из snapshot `GET /api/v1/menu/`; оба варианта опираются на существующие endpoints.
 
 ### 9.2. Будущие (из `SYNC.md`, не реализовывать здесь)
 
@@ -469,7 +579,8 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 | 5 | Должен ли kitchen status enqueue при offline, если item ещё не в local cache? | Только для items, уже известных устройству (полученных online ранее) |
 | 6 | Clock skew `client_created_at` / `paid_at` | Хранить frozen ISO strings; сервер уже парсит |
 | 7 | Multi-operator devices | Вне текущего MVP железа; архитектура UUID это допускает |
-| 8 | Нужен ли pull menu version watermark отдельным endpoint? | Пока достаточно `GET /menu/` snapshot |
+| 8 | Нужен ли pull menu version watermark отдельным endpoint? | Пока достаточно `GET /api/v1/menu/categories/` + `GET /api/v1/menu/products/` и/или snapshot `GET /api/v1/menu/` |
+| 9 | Длительность outbox lease vs HTTP timeout | Lease ≥ client call timeout; уточнить при 6.6 WorkManager |
 
 ---
 
@@ -480,7 +591,8 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 | Совместимость с текущим Android Foundation / Operator / Kitchen | Да: outbox использует те же DTO/UUID |
 | Не нарушает серверную идемпотентность | Да: те же operation_id + payload |
 | Не меняет серверные цены задним числом | Да: CONFLICT path, no silent accept |
-| Не теряет операции при перезапуске | Да: Room outbox (to-be) |
+| Не теряет операции при перезапуске | Да: Room outbox (to-be) + lease → UNKNOWN identical retry |
+| Одна op не шлётся двумя workers | Да: atomic claim + lease (§5.4) |
 | Масштаб станций / планшетов | Да: station-scoped kitchen; server fan-out |
 | Backend/API не меняются на 6.1 | Да: docs only |
 
