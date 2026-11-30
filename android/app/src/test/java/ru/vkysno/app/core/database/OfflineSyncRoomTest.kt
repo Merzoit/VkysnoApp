@@ -194,6 +194,66 @@ class OfflineSyncRoomTest {
     }
 
     @Test
+    fun outbox_leaseBoundary_equalNow_isStaleNotActive() = runBlocking {
+        val now = 50_000L
+        val payload = """{"boundary":true}"""
+        val hash = "hash-boundary"
+        outboxDao.insert(
+            sampleOutbox(id = "lease-eq", payload = payload, hash = hash).copy(
+                status = OutboxStatus.IN_PROGRESS,
+                claimedAtEpochMs = now - 1_000L,
+                claimedBy = "dead",
+                leaseUntilEpochMs = now,
+            ),
+        )
+
+        assertNull(outboxDao.getEarliestActiveLeaseUntilEpochMs(now))
+        assertEquals(1, outboxDao.getStaleInProgress(now).size)
+
+        val recovered = outboxDao.recoverStaleInProgress(now)
+        assertEquals(1, recovered)
+        val op = outboxDao.getById("lease-eq")!!
+        assertEquals(OutboxStatus.UNKNOWN_RESULT, op.status)
+        assertEquals("lease-eq", op.operationId)
+        assertEquals(payload, op.payload)
+        assertEquals(hash, op.payloadHash)
+        assertNull(op.leaseUntilEpochMs)
+        assertNull(op.claimedBy)
+    }
+
+    @Test
+    fun outbox_leaseBoundary_lessThanNow_recovers() = runBlocking {
+        val now = 50_000L
+        outboxDao.insert(
+            sampleOutbox(id = "lease-lt").copy(
+                status = OutboxStatus.IN_PROGRESS,
+                leaseUntilEpochMs = now - 1L,
+            ),
+        )
+        assertEquals(1, outboxDao.recoverStaleInProgress(now))
+        assertEquals(OutboxStatus.UNKNOWN_RESULT, outboxDao.getById("lease-lt")!!.status)
+    }
+
+    @Test
+    fun outbox_leaseBoundary_greaterThanNow_notRecovered() = runBlocking {
+        val now = 50_000L
+        outboxDao.insert(
+            sampleOutbox(id = "lease-gt").copy(
+                status = OutboxStatus.IN_PROGRESS,
+                claimedBy = "alive",
+                leaseUntilEpochMs = now + 1L,
+            ),
+        )
+        assertEquals(now + 1L, outboxDao.getEarliestActiveLeaseUntilEpochMs(now))
+        assertTrue(outboxDao.getStaleInProgress(now).isEmpty())
+        assertEquals(0, outboxDao.recoverStaleInProgress(now))
+        val op = outboxDao.getById("lease-gt")!!
+        assertEquals(OutboxStatus.IN_PROGRESS, op.status)
+        assertEquals("alive", op.claimedBy)
+        assertEquals(now + 1L, op.leaseUntilEpochMs)
+    }
+
+    @Test
     fun outbox_operationIdUnique() = runBlocking {
         outboxDao.insert(sampleOutbox(id = "op-1"))
         try {

@@ -123,4 +123,19 @@ class SyncFollowUpPlannerTest {
         )
         assertEquals(SyncFollowUpPlanner.Decision.None, d)
     }
+
+    @Test
+    fun leaseEqualNow_notScheduledAsActive_daoWouldReturnNull() {
+        // DAO getEarliestActiveLeaseUntilEpochMs uses leaseUntil > now, so == now → null.
+        // Recover uses <= now; Worker flush at expiry recovers without busy-loop delay.
+        val d = SyncFollowUpPlanner.decide(
+            nowEpochMs = 10_000L,
+            pendingCount = 1,
+            readyCount = 0,
+            earliestNextRetryAtEpochMs = null,
+            earliestActiveLeaseUntilEpochMs = null,
+            stoppedForAuthFailure = false,
+        )
+        assertEquals(SyncFollowUpPlanner.Decision.None, d)
+    }
 }

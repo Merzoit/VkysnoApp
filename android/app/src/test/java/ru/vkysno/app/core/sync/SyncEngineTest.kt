@@ -358,6 +358,39 @@ class SyncEngineTest {
     }
 
     @Test
+    fun leaseEqualNow_recoversAndSendsInSameFlush_preservingIdentity() = runBlocking {
+        val payload = createPayload("op-eq")
+        insertLocalOrder(createOpId = "op-eq")
+        val now = clock.nowEpochMs()
+        db.outboxDao().insert(
+            OutboxOperationEntity(
+                operationId = "op-eq",
+                deviceId = "dev",
+                operationType = OutboxOperationType.ORDER_CREATE,
+                entityId = "ord-1",
+                payload = payload,
+                payloadHash = OutboxPayloadHasher.sha256Hex(payload),
+                createdAtEpochMs = 1L,
+                status = OutboxStatus.IN_PROGRESS,
+                claimedAtEpochMs = now - 1_000L,
+                claimedBy = "dead-worker",
+                leaseUntilEpochMs = now,
+            ),
+        )
+        coEvery { api.createOrder(any()) } returns Response.success(orderDto())
+
+        val result = engine.flush()
+        assertEquals(1, result.recoveredStale)
+        assertEquals(1, result.confirmed)
+        val op = db.outboxDao().getById("op-eq")!!
+        assertEquals(OutboxStatus.CONFIRMED, op.status)
+        assertEquals("op-eq", op.operationId)
+        assertEquals(payload, op.payload)
+        assertEquals(OutboxPayloadHasher.sha256Hex(payload), op.payloadHash)
+        coVerify(exactly = 1) { api.createOrder(any()) }
+    }
+
+    @Test
     fun activeLease_survivesFirstFlush_thenRecoversOnSecondAfterExpiry() = runBlocking {
         val payload = createPayload("op-lease")
         insertLocalOrder(createOpId = "op-lease")

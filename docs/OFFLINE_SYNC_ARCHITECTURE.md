@@ -774,7 +774,8 @@ SyncWorker → SyncEngine.flush()   ← единственный HTTP Outbox pat
   - иначе `min(earliest nextRetryAt, earliest active leaseUntil)` → delayed work;
   - пустая reclaimable очередь → ничего не планирует.
 - **IN_PROGRESS + живой lease** (типичный process death mid-HTTP): `getReadyToSend` / `getEarliestNextRetryAtEpochMs` не видят строку, но `getEarliestActiveLeaseUntilEpochMs` даёт момент wake-up. После expiry следующий flush вызывает `recoverStaleInProgress()` → `UNKNOWN_RESULT` с тем же `operation_id` / payload / hash, затем повторная отправка.
-- `SyncEngine.flush()` вызывает `recoverStaleInProgress` **на каждом** проходе под mutex (не только один раз на процесс), чтобы delayed lease wake-up в том же process работал.
+- **Граница времени:** `leaseUntil > now` — активный; `leaseUntil <= now` — stale/recoverable. Active-query использует строгое `>`; recover/`getStaleInProgress` — `<=`, чтобы `leaseUntil == now` не зависал навсегда в `IN_PROGRESS`.
+- `SyncEngine.flush()` вызывает `recoverStaleInProgress` **на каждом** проходе под mutex (не только один раз на процесс), чтобы delayed lease wake-up в том же process работал (в т.ч. ровно в момент expiry).
 - При одновременных IN_PROGRESS и RETRY_WAIT планируется ближайший timestamp (без busy-loop).
 - `SyncResult.StopReason.AuthFailure` (401/403) → `Result.failure()` — **без** бесконечных повторов с теми же credentials.
 - `CONFLICT` / `FAILED_FINAL` не входят в reclaimable set — повторно не шлются.
