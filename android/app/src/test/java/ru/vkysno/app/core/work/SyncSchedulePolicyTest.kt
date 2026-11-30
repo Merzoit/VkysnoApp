@@ -221,6 +221,7 @@ class SyncWorkerLogicTest {
         coEvery { dao.countPendingOperations() } returns 1
         coEvery { dao.getReadyToSend(any()) } returns emptyList()
         coEvery { dao.getEarliestNextRetryAtEpochMs(any()) } returns now + 30_000L
+        coEvery { dao.getEarliestActiveLeaseUntilEpochMs(any()) } returns null
 
         val wm = WorkManager.getInstance(appContext)
         SyncScheduler.cancelAll(appContext, wm)
@@ -230,6 +231,45 @@ class SyncWorkerLogicTest {
         val delayed = wm.getWorkInfosForUniqueWork(SyncSchedulePolicy.UNIQUE_DELAYED).get()
         assertEquals(1, delayed.size)
         coVerify { dao.getEarliestNextRetryAtEpochMs(any()) }
+    }
+
+    @Test
+    fun inProgress_activeLease_schedulesDelayedUntilExpiry() = runBlocking {
+        val now = System.currentTimeMillis()
+        val engine = mockk<SyncEngine>()
+        val dao = mockk<OutboxDao>()
+        coEvery { engine.flush() } returns SyncResult(stoppedReason = SyncResult.StopReason.QueueEmpty)
+        coEvery { dao.countPendingOperations() } returns 1
+        coEvery { dao.getReadyToSend(any()) } returns emptyList()
+        coEvery { dao.getEarliestNextRetryAtEpochMs(any()) } returns null
+        coEvery { dao.getEarliestActiveLeaseUntilEpochMs(any()) } returns now + 40_000L
+
+        val wm = WorkManager.getInstance(appContext)
+        SyncScheduler.cancelAll(appContext, wm)
+
+        buildWorker(engine, dao).doWork()
+
+        val delayed = wm.getWorkInfosForUniqueWork(SyncSchedulePolicy.UNIQUE_DELAYED).get()
+        assertEquals(1, delayed.size)
+        coVerify { dao.getEarliestActiveLeaseUntilEpochMs(any()) }
+        coVerify(exactly = 0) { dao.insert(any()) }
+    }
+
+    @Test
+    fun emptyQueue_doesNotScheduleDelayed() = runBlocking {
+        val engine = mockk<SyncEngine>()
+        val dao = mockk<OutboxDao>()
+        coEvery { engine.flush() } returns SyncResult(stoppedReason = SyncResult.StopReason.QueueEmpty)
+        coEvery { dao.countPendingOperations() } returns 0
+
+        val wm = WorkManager.getInstance(appContext)
+        SyncScheduler.cancelAll(appContext, wm)
+
+        buildWorker(engine, dao).doWork()
+
+        val delayed = wm.getWorkInfosForUniqueWork(SyncSchedulePolicy.UNIQUE_DELAYED).get()
+        assertTrue(delayed.isEmpty())
+        coVerify(exactly = 0) { dao.getEarliestActiveLeaseUntilEpochMs(any()) }
     }
 
     @Test

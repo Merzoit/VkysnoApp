@@ -2,8 +2,9 @@ package ru.vkysno.app.data.remote
 
 import android.util.Log
 import com.squareup.moshi.JsonAdapter
+import com.squareup.moshi.JsonDataException
+import com.squareup.moshi.JsonEncodingException
 import com.squareup.moshi.Moshi
-import com.squareup.moshi.Types
 import okhttp3.ResponseBody
 import retrofit2.Response
 import ru.vkysno.app.BuildConfig
@@ -19,8 +20,7 @@ import javax.inject.Singleton
 class PairingDiagnostics @Inject constructor(
     moshi: Moshi,
 ) {
-    private val mapAdapter: JsonAdapter<Map<String, Any?>> =
-        moshi.adapter(Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java))
+    private val anyAdapter: JsonAdapter<Any> = moshi.adapter(Any::class.java)
 
     fun logHttpFailure(response: Response<*>) {
         val http = response.code()
@@ -74,35 +74,53 @@ class PairingDiagnostics @Inject constructor(
         }
     }
 
+    /**
+     * Recursively masks sensitive keys in Map/List JSON trees.
+     * On parse failure returns an opaque placeholder — never the original body.
+     */
     fun redactSensitiveJson(raw: String): String {
         if (raw.isBlank()) return raw
         return try {
-            val map = mapAdapter.fromJson(raw) ?: return raw
-            val redacted = map.mapValues { (key, value) ->
-                if (SENSITIVE_KEYS.any { it.equals(key, ignoreCase = true) }) {
-                    REDACTED
-                } else {
-                    value
-                }
-            }
-            mapAdapter.toJson(redacted)
+            val parsed = anyAdapter.fromJson(raw) ?: return opaquePlaceholder(raw)
+            anyAdapter.toJson(redactValue(parsed))
         } catch (_: Exception) {
-            // Non-JSON or unparsable — do not echo potentially sensitive plaintext.
-            "<non-json-or-unparsed len=${raw.length}>"
+            opaquePlaceholder(raw)
         }
+    }
+
+    private fun redactValue(value: Any?): Any? {
+        return when (value) {
+            null -> null
+            is Map<*, *> -> redactMap(value)
+            is List<*> -> value.map { redactValue(it) }
+            else -> value
+        }
+    }
+
+    private fun redactMap(map: Map<*, *>): Map<String, Any?> {
+        val out = LinkedHashMap<String, Any?>(map.size)
+        for ((rawKey, rawValue) in map) {
+            val key = rawKey?.toString() ?: continue
+            out[key] = if (isSensitiveKey(key)) {
+                REDACTED
+            } else {
+                redactValue(rawValue)
+            }
+        }
+        return out
     }
 
     fun extractStructuredCode(safeBody: String?): String? {
         if (safeBody.isNullOrBlank()) return null
         return try {
-            val map = mapAdapter.fromJson(safeBody) ?: return null
+            val parsed = anyAdapter.fromJson(safeBody) as? Map<*, *> ?: return null
             // Domain envelope: {"error":{"code":"..."}}
-            val errorObj = map["error"]
+            val errorObj = parsed["error"]
             if (errorObj is Map<*, *>) {
                 errorObj["code"]?.toString()?.takeIf { it.isNotBlank() }?.let { return it }
             }
             // DRF field errors include "code" key for pairing-code failures (field name, not secret).
-            when (val codeField = map["code"]) {
+            when (val codeField = parsed["code"]) {
                 is List<*> -> codeField.firstOrNull()?.toString()
                 is String -> codeField
                 else -> null
@@ -134,6 +152,7 @@ class PairingDiagnostics @Inject constructor(
         const val ENDPOINT = "api/v1/devices/pair/"
         private const val MAX_PEEK_BYTES = 64L * 1024L
         private const val REDACTED = "***"
+
         // Do NOT redact DRF field key "code" in error responses — values are messages, not secrets.
         // Never log request bodies (pairing code lives only there).
         private val SENSITIVE_KEYS = setOf(
@@ -146,6 +165,34 @@ class PairingDiagnostics @Inject constructor(
             "auth_token",
             "raw_token",
             "pairing_code",
+            "access_token",
+            "refresh_token",
+            "id_token",
+            "secret",
+            "client_secret",
         )
+
+        fun isSensitiveKey(key: String): Boolean =
+            SENSITIVE_KEYS.any { it.equals(key, ignoreCase = true) }
+
+        fun opaquePlaceholder(raw: String): String =
+            "<non-json-or-unparsed len=${raw.length}>"
+
+        /**
+         * True when the throwable chain is a Moshi/JSON conversion failure
+         * (not a transport IOException alone).
+         */
+        fun isSerializationFailure(throwable: Throwable): Boolean {
+            var cur: Throwable? = throwable
+            while (cur != null) {
+                when (cur) {
+                    is JsonDataException,
+                    is JsonEncodingException,
+                    -> return true
+                }
+                cur = cur.cause
+            }
+            return false
+        }
     }
 }

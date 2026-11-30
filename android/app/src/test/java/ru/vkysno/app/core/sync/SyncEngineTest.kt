@@ -358,6 +358,46 @@ class SyncEngineTest {
     }
 
     @Test
+    fun activeLease_survivesFirstFlush_thenRecoversOnSecondAfterExpiry() = runBlocking {
+        val payload = createPayload("op-lease")
+        insertLocalOrder(createOpId = "op-lease")
+        val leaseUntil = clock.nowEpochMs() + 30_000L
+        db.outboxDao().insert(
+            OutboxOperationEntity(
+                operationId = "op-lease",
+                deviceId = "dev",
+                operationType = OutboxOperationType.ORDER_CREATE,
+                entityId = "ord-1",
+                payload = payload,
+                payloadHash = OutboxPayloadHasher.sha256Hex(payload),
+                createdAtEpochMs = 1L,
+                status = OutboxStatus.IN_PROGRESS,
+                claimedAtEpochMs = clock.nowEpochMs(),
+                claimedBy = "dead-worker",
+                leaseUntilEpochMs = leaseUntil,
+            ),
+        )
+        coEvery { api.createOrder(any()) } returns Response.success(orderDto())
+
+        val first = engine.flush()
+        assertEquals(0, first.recoveredStale)
+        assertEquals(0, first.attempted)
+        val mid = db.outboxDao().getById("op-lease")!!
+        assertEquals(OutboxStatus.IN_PROGRESS, mid.status)
+        assertEquals(payload, mid.payload)
+        assertEquals("op-lease", mid.operationId)
+
+        clock.advance(31_000L)
+        val second = engine.flush()
+        assertEquals(1, second.recoveredStale)
+        val done = db.outboxDao().getById("op-lease")!!
+        assertEquals(OutboxStatus.CONFIRMED, done.status)
+        assertEquals(payload, done.payload)
+        assertEquals(OutboxPayloadHasher.sha256Hex(payload), done.payloadHash)
+        assertEquals("op-lease", done.operationId)
+    }
+
+    @Test
     fun concurrentFlush_noParallelHttp() = runTest {
         insertLocalOrder(createOpId = "op-c1")
         insertOutbox(OutboxOperationType.ORDER_CREATE, createPayload("op-c1"), id = "op-c1")
@@ -757,5 +797,8 @@ class SyncEngineTest {
 
     private class MutableSyncClock(private var now: Long) : SyncClock {
         override fun nowEpochMs(): Long = now
+        fun advance(deltaMs: Long) {
+            now += deltaMs
+        }
     }
 }

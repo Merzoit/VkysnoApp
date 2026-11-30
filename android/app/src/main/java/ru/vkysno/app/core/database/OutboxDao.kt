@@ -83,6 +83,21 @@ abstract class OutboxDao {
     abstract suspend fun getEarliestNextRetryAtEpochMs(nowEpochMs: Long): Long?
 
     /**
+     * Earliest still-active lease among IN_PROGRESS ops.
+     * After process death, SyncWorker schedules delayed work until this time so
+     * [recoverStaleInProgress] can reclaim the row on the next flush.
+     */
+    @Query(
+        """
+        SELECT MIN(leaseUntilEpochMs) FROM outbox_operation
+        WHERE status = 'IN_PROGRESS'
+          AND leaseUntilEpochMs IS NOT NULL
+          AND leaseUntilEpochMs > :nowEpochMs
+        """,
+    )
+    abstract suspend fun getEarliestActiveLeaseUntilEpochMs(nowEpochMs: Long): Long?
+
+    /**
      * Conditional atomic claim. Returns rows affected (1 = success, 0 = not claimed).
      * Does not mutate payload / payloadHash / operationId.
      */

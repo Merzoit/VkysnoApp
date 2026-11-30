@@ -41,7 +41,7 @@ class DeviceRepositoryPairingTest {
     private val dao = mockk<RegisteredDeviceDao>(relaxed = true)
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
     private val errorMapper = NetworkErrorMapper(moshi)
-    private val pairingDiagnostics = PairingDiagnostics(moshi)
+    private val pairingDiagnostics = io.mockk.spyk(PairingDiagnostics(moshi))
 
     private fun repository() = DeviceRepositoryImpl(
         api = api,
@@ -316,5 +316,27 @@ class DeviceRepositoryPairingTest {
 
         val result = repository().checkHealth()
         assertTrue(result is Result.Failure)
+    }
+
+    @Test
+    fun `pairDevice network failure uses logNetworkFailure`() = runTest {
+        stubCommonFlows()
+        coEvery { api.pairDevice(any()) } throws IOException("offline")
+
+        val result = repository().pairDevice("AB12-CD34", "Device")
+        assertTrue(result is Result.Failure)
+        io.mockk.verify(exactly = 1) { pairingDiagnostics.logNetworkFailure(any()) }
+        io.mockk.verify(exactly = 0) { pairingDiagnostics.logSerializationFailure(any()) }
+    }
+
+    @Test
+    fun `pairDevice serialization failure uses logSerializationFailure`() = runTest {
+        stubCommonFlows()
+        coEvery { api.pairDevice(any()) } throws com.squareup.moshi.JsonDataException("bad json")
+
+        val result = repository().pairDevice("AB12-CD34", "Device")
+        assertTrue(result is Result.Failure)
+        io.mockk.verify(exactly = 1) { pairingDiagnostics.logSerializationFailure(any()) }
+        io.mockk.verify(exactly = 0) { pairingDiagnostics.logNetworkFailure(any()) }
     }
 }

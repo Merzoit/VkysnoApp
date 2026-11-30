@@ -19,7 +19,6 @@ import ru.vkysno.app.core.database.VkysnoDatabase
 import ru.vkysno.app.data.remote.dto.KitchenItemDto
 import ru.vkysno.app.data.remote.dto.OrderDto
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -42,7 +41,6 @@ class SyncEngine @Inject constructor(
     private val clock: SyncClock,
 ) {
     private val mutex = Mutex()
-    private val recoveredThisProcess = AtomicBoolean(false)
     private val executorId: String = "sync-engine-${UUID.randomUUID()}"
 
     /**
@@ -55,8 +53,11 @@ class SyncEngine @Inject constructor(
         var result = SyncResult()
         val now = clock.nowEpochMs()
 
-        if (recoveredThisProcess.compareAndSet(false, true)) {
-            val recovered = outboxDao.recoverStaleInProgress(now)
+        // Every flush: reclaim expired IN_PROGRESS (process death / lease wait).
+        // Cheap no-op when none stale; required so WorkManager delayed lease wake-ups work
+        // within the same process after the first flush already ran.
+        val recovered = outboxDao.recoverStaleInProgress(now)
+        if (recovered > 0) {
             result = result.copy(recoveredStale = recovered)
         }
 

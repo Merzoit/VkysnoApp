@@ -45,25 +45,45 @@ class SyncWorker @AssistedInject constructor(
             return mapped
         }
 
-        // Schedule deferred retry for backoff without busy-looping WorkManager.
+        scheduleFollowUp(result)
+        return mapped
+    }
+
+    /**
+     * After flush: ready → immediate; else nearest of nextRetry / active lease expiry.
+     * IN_PROGRESS with a live lease is not ready and has no nextRetry — without this,
+     * process death leaves the queue stuck until a manual flush.
+     */
+    private suspend fun scheduleFollowUp(result: SyncResult) {
         val now = System.currentTimeMillis()
         val pending = outboxDao.countPendingOperations()
-        if (pending > 0) {
-            val ready = outboxDao.getReadyToSend(now)
-            if (ready.isEmpty()) {
-                val nextAt = outboxDao.getEarliestNextRetryAtEpochMs(now)
-                if (nextAt != null && nextAt > now) {
-                    SyncScheduler.scheduleDelayed(
-                        applicationContext,
-                        delayMs = (nextAt - now).coerceAtLeast(1L),
-                    )
-                }
-            } else if (result.stoppedReason != SyncResult.StopReason.AuthFailure) {
-                // Ready work remains (e.g. transient stop) — ask for another pass.
-                SyncScheduler.requestSync(applicationContext)
-            }
+        val readyCount = if (pending > 0) outboxDao.getReadyToSend(now).size else 0
+        val nextRetry = if (pending > 0 && readyCount == 0) {
+            outboxDao.getEarliestNextRetryAtEpochMs(now)
+        } else {
+            null
         }
-        return mapped
+        val leaseUntil = if (pending > 0 && readyCount == 0) {
+            outboxDao.getEarliestActiveLeaseUntilEpochMs(now)
+        } else {
+            null
+        }
+        when (
+            val decision = SyncFollowUpPlanner.decide(
+                nowEpochMs = now,
+                pendingCount = pending,
+                readyCount = readyCount,
+                earliestNextRetryAtEpochMs = nextRetry,
+                earliestActiveLeaseUntilEpochMs = leaseUntil,
+                stoppedForAuthFailure = result.stoppedReason == SyncResult.StopReason.AuthFailure,
+            )
+        ) {
+            SyncFollowUpPlanner.Decision.None -> Unit
+            SyncFollowUpPlanner.Decision.Immediate ->
+                SyncScheduler.requestSync(applicationContext)
+            is SyncFollowUpPlanner.Decision.Delayed ->
+                SyncScheduler.scheduleDelayed(applicationContext, decision.delayMs)
+        }
     }
 }
 

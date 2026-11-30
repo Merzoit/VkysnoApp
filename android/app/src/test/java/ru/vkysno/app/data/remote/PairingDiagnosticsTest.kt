@@ -1,5 +1,6 @@
 package ru.vkysno.app.data.remote
 
+import com.squareup.moshi.JsonDataException
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import okhttp3.MediaType.Companion.toMediaType
@@ -12,6 +13,8 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
+import java.io.IOException
+import java.net.SocketTimeoutException
 
 class PairingDiagnosticsTest {
 
@@ -28,6 +31,61 @@ class PairingDiagnosticsTest {
     }
 
     @Test
+    fun redact_nested_device_token() {
+        val raw = """{"device":{"device_token":"NESTED-SECRET","name":"Tablet"}}"""
+        val redacted = diagnostics.redactSensitiveJson(raw)
+        assertFalse(redacted.contains("NESTED-SECRET"))
+        assertTrue(redacted.contains("Tablet"))
+        assertTrue(redacted.contains("***"))
+    }
+
+    @Test
+    fun redact_nested_access_and_refresh() {
+        val raw = """{"auth":{"access":"A-SECRET","refresh":"R-SECRET"},"ok":true}"""
+        val redacted = diagnostics.redactSensitiveJson(raw)
+        assertFalse(redacted.contains("A-SECRET"))
+        assertFalse(redacted.contains("R-SECRET"))
+        assertTrue(redacted.contains("***"))
+    }
+
+    @Test
+    fun redact_secrets_inside_arrays() {
+        val raw = """{"items":[{"token":"T1"},{"device_token":"T2"},{"name":"safe"}]}"""
+        val redacted = diagnostics.redactSensitiveJson(raw)
+        assertFalse(redacted.contains("T1"))
+        assertFalse(redacted.contains("T2"))
+        assertTrue(redacted.contains("safe"))
+    }
+
+    @Test
+    fun redact_multiple_nesting_levels() {
+        val raw =
+            """{"a":{"b":{"c":{"access_token":"DEEP","meta":{"refresh_token":"DEEPER"}}}}}"""
+        val redacted = diagnostics.redactSensitiveJson(raw)
+        assertFalse(redacted.contains("DEEP"))
+        assertFalse(redacted.contains("DEEPER"))
+        assertTrue(redacted.contains("***"))
+    }
+
+    @Test
+    fun unparsed_body_does_not_echo_secrets() {
+        val redacted = diagnostics.redactSensitiveJson("not-json-but-maybe-AB12-CD34-token")
+        assertTrue(redacted.startsWith("<non-json"))
+        assertFalse(redacted.contains("AB12-CD34"))
+    }
+
+    @Test
+    fun drf_pairing_code_error_still_visible() {
+        val raw = """{"code":["Invalid or unavailable pairing code."]}"""
+        val redacted = diagnostics.redactSensitiveJson(raw)
+        assertTrue(redacted.contains("Invalid or unavailable pairing code."))
+        assertEquals(
+            "Invalid or unavailable pairing code.",
+            diagnostics.extractStructuredCode(redacted),
+        )
+    }
+
+    @Test
     fun peekBody_doesNotConsume_errorBody_for_mapper() {
         val json = """{"code":["Invalid or unavailable pairing code."]}"""
         val media = "application/json".toMediaType()
@@ -38,30 +96,26 @@ class PairingDiagnosticsTest {
             .message("Bad Request")
             .body(json.toResponseBody(media))
             .build()
-        // Separate ResponseBody instance from raw — mirrors real OkHttp/Retrofit split.
         val retrofitResponse = Response.error<Any>(json.toResponseBody(media), raw)
 
         val peeked = diagnostics.peekSafeBody(retrofitResponse)
         assertNotNull(peeked.body)
         assertTrue(peeked.body!!.contains("Invalid or unavailable"))
 
-        // Retrofit errorBody still readable after peek.
         val mapper = NetworkErrorMapper(moshi)
         val error = mapper.mapPairingError(retrofitResponse.code(), retrofitResponse.errorBody())
         assertTrue(error is ru.vkysno.app.domain.model.AppError.PairingCodeInvalid)
     }
 
     @Test
-    fun extractStructuredCode_from_drf_field_errors() {
-        val body = """{"code":["Invalid or unavailable pairing code."]}"""
-        val code = diagnostics.extractStructuredCode(body)
-        assertEquals("Invalid or unavailable pairing code.", code)
-    }
-
-    @Test
-    fun unparsed_body_does_not_echo_secrets() {
-        val redacted = diagnostics.redactSensitiveJson("not-json-but-maybe-AB12-CD34-token")
-        assertTrue(redacted.startsWith("<non-json"))
-        assertFalse(redacted.contains("AB12-CD34"))
+    fun serialization_vs_network_classification() {
+        assertTrue(PairingDiagnostics.isSerializationFailure(JsonDataException("bad")))
+        assertTrue(
+            PairingDiagnostics.isSerializationFailure(
+                RuntimeException(JsonDataException("wrapped")),
+            ),
+        )
+        assertFalse(PairingDiagnostics.isSerializationFailure(SocketTimeoutException("t")))
+        assertFalse(PairingDiagnostics.isSerializationFailure(IOException("network")))
     }
 }

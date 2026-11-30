@@ -161,6 +161,39 @@ class OfflineSyncRoomTest {
     }
 
     @Test
+    fun outbox_earliestActiveLease_picksMinimumFuture() = runBlocking {
+        val now = 10_000L
+        outboxDao.insert(
+            sampleOutbox(id = "lease-far").copy(
+                status = OutboxStatus.IN_PROGRESS,
+                leaseUntilEpochMs = now + 60_000L,
+            ),
+        )
+        outboxDao.insert(
+            sampleOutbox(id = "lease-near").copy(
+                status = OutboxStatus.IN_PROGRESS,
+                leaseUntilEpochMs = now + 5_000L,
+            ),
+        )
+        outboxDao.insert(
+            sampleOutbox(id = "lease-expired").copy(
+                status = OutboxStatus.IN_PROGRESS,
+                leaseUntilEpochMs = now - 1L,
+            ),
+        )
+        outboxDao.insert(
+            sampleOutbox(id = "retry").copy(
+                status = OutboxStatus.RETRY_WAIT,
+                nextRetryAtEpochMs = now + 3_000L,
+            ),
+        )
+        assertEquals(now + 5_000L, outboxDao.getEarliestActiveLeaseUntilEpochMs(now))
+        assertEquals(now + 3_000L, outboxDao.getEarliestNextRetryAtEpochMs(now))
+        assertTrue(outboxDao.getReadyToSend(now).isEmpty())
+        assertEquals(4, outboxDao.countPendingOperations())
+    }
+
+    @Test
     fun outbox_operationIdUnique() = runBlocking {
         outboxDao.insert(sampleOutbox(id = "op-1"))
         try {

@@ -143,7 +143,11 @@ class DeviceRepositoryImpl @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            pairingDiagnostics.logNetworkFailure(e)
+            if (PairingDiagnostics.isSerializationFailure(e)) {
+                pairingDiagnostics.logSerializationFailure(e)
+            } else {
+                pairingDiagnostics.logNetworkFailure(e)
+            }
             Result.Failure(errorMapper.fromThrowable(e))
         }
     }

@@ -617,7 +617,7 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 | **6.4** | Operator write-local create + enqueue Outbox; conflict UI | **Сделано** (см. §16) |
 | **6.5** | Durable payment outbox after synced create; audit-preserving confirm | **Сделано** (см. §17) |
 | **6.6** | Durable kitchen pending/outbox; migrate KitchenPendingOps → Room | **Сделано** (см. §18) |
-| **6.7** | WorkManager SyncWorker; connectivity/boot triggers; pairing diagnostics | **Сделано** (см. §19) |
+| **6.7** | WorkManager SyncWorker; connectivity/boot triggers; pairing diagnostics | **Сделано** (см. §19; hotfix 6.7.1 — lease follow-up + recursive redact) |
 | **6.8** | (Backend, отдельный этап) sync push/pull/ack + server_events при необходимости | Далее |
 
 ---
@@ -766,17 +766,23 @@ SyncWorker → SyncEngine.flush()   ← единственный HTTP Outbox pat
 - **Не** используется `UNMETERED` и не требуется validated Internet.
 - Локальный сервер в LAN без выхода в Internet — допустимый сценарий синхронизации.
 
-### Backoff и AuthFailure
+### Backoff, lease recovery и AuthFailure
 
 - Worker не реализует собственный backoff: опирается на Outbox `nextRetryAtEpochMs` / `RETRY_WAIT`.
-- Если после flush очередь непуста, но нет ready ops → `scheduleDelayed(nextRetryAt - now)` (без busy-loop).
+- После flush `SyncFollowUpPlanner` выбирает ближайшее продолжение:
+  - есть ready ops → immediate unique work;
+  - иначе `min(earliest nextRetryAt, earliest active leaseUntil)` → delayed work;
+  - пустая reclaimable очередь → ничего не планирует.
+- **IN_PROGRESS + живой lease** (типичный process death mid-HTTP): `getReadyToSend` / `getEarliestNextRetryAtEpochMs` не видят строку, но `getEarliestActiveLeaseUntilEpochMs` даёт момент wake-up. После expiry следующий flush вызывает `recoverStaleInProgress()` → `UNKNOWN_RESULT` с тем же `operation_id` / payload / hash, затем повторная отправка.
+- `SyncEngine.flush()` вызывает `recoverStaleInProgress` **на каждом** проходе под mutex (не только один раз на процесс), чтобы delayed lease wake-up в том же process работал.
+- При одновременных IN_PROGRESS и RETRY_WAIT планируется ближайший timestamp (без busy-loop).
 - `SyncResult.StopReason.AuthFailure` (401/403) → `Result.failure()` — **без** бесконечных повторов с теми же credentials.
 - `CONFLICT` / `FAILED_FINAL` не входят в reclaimable set — повторно не шлются.
 - Ручной `flush()` в UseCase сохранён; сосуществует с Worker через общий Mutex (нет параллельной отправки).
 
 ### Pairing diagnostics
 
-**Android** (`PairingDiagnostics`): при неуспехе `POST api/v1/devices/pair/` логирует `PAIRING_FAILED http=… endpoint=… body=…` через `peekBody()` (не ломает `errorBody()` / UI mapping). В debug — безопасное тело с redact `device_token`/JWT; request body и plaintext code **не** логируются.
+**Android** (`PairingDiagnostics`): при неуспехе `POST api/v1/devices/pair/` логирует `PAIRING_FAILED http=… endpoint=… body=…` через `peekBody()` (не ломает `errorBody()` / UI mapping). В debug — безопасное тело с **рекурсивной** redact чувствительных ключей (`device_token`, `access`/`refresh`, `token`, …) на любой глубине Map/List; при ошибке парсинга исходное тело **не** выводится. Сетевые сбои → `logNetworkFailure`; Moshi `JsonDataException` / `JsonEncodingException` → `logSerializationFailure`. Request body и plaintext pairing code **не** логируются.
 
 Пример (debug):
 
