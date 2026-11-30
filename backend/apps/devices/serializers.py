@@ -11,9 +11,11 @@ from apps.devices.models import (
     generate_device_token,
     hash_secret,
 )
+from apps.devices.pairing_diagnostics import log_pairing_rejected
 from apps.devices.services.pairing import PairingCodeCreateError, create_pairing_code
 
-# Do not distinguish invalid / expired / used — reduces code enumeration signal.
+# Do not distinguish invalid / expired / used in HTTP response — reduces code enumeration signal.
+# Internal logs record the specific reason (never plaintext code).
 PAIRING_CODE_ERROR = "Invalid or unavailable pairing code."
 DEVICE_EXISTS_ERROR = "Device is already registered."
 
@@ -89,20 +91,56 @@ class PairDeviceSerializer(serializers.Serializer):
     meta = serializers.DictField(required=False)
 
     def create(self, validated_data):
+        # Hash immediately; never log plaintext code.
         code_hash = hash_secret(validated_data["code"].strip().upper())
         device_id = validated_data["device_id"]
 
         with transaction.atomic():
             if Device.objects.select_for_update().filter(id=device_id).exists():
+                log_pairing_rejected(
+                    stage="device_check",
+                    reason="device_already_registered",
+                    device_id=str(device_id),
+                )
                 raise serializers.ValidationError({"device_id": DEVICE_EXISTS_ERROR})
 
             try:
                 # Lock only pairing row — select_related on nullable FKs breaks FOR UPDATE on Postgres.
                 pairing = DevicePairingCode.objects.select_for_update().get(code_hash=code_hash)
             except DevicePairingCode.DoesNotExist as exc:
+                log_pairing_rejected(
+                    stage="code_lookup",
+                    reason="code_not_found",
+                    device_id=str(device_id),
+                )
                 raise serializers.ValidationError({"code": PAIRING_CODE_ERROR}) from exc
 
-            if not pairing.is_usable:
+            if pairing.is_revoked:
+                log_pairing_rejected(
+                    stage="code_check",
+                    reason="code_revoked",
+                    pairing_id=str(pairing.id),
+                    device_id=str(device_id),
+                )
+                raise serializers.ValidationError({"code": PAIRING_CODE_ERROR})
+
+            if pairing.used_at is not None:
+                log_pairing_rejected(
+                    stage="code_check",
+                    reason="code_already_used",
+                    pairing_id=str(pairing.id),
+                    device_id=str(device_id),
+                )
+                raise serializers.ValidationError({"code": PAIRING_CODE_ERROR})
+
+            if timezone.now() >= pairing.expires_at:
+                log_pairing_rejected(
+                    stage="code_check",
+                    reason="code_expired",
+                    pairing_id=str(pairing.id),
+                    device_id=str(device_id),
+                    expires_at=pairing.expires_at.isoformat(),
+                )
                 raise serializers.ValidationError({"code": PAIRING_CODE_ERROR})
 
             raw_token = generate_device_token()

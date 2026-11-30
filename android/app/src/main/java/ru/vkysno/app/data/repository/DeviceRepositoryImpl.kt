@@ -14,6 +14,7 @@ import ru.vkysno.app.core.security.SecureDeviceTokenStore
 import ru.vkysno.app.core.security.SecureUserTokenStore
 import ru.vkysno.app.core.security.TokenDecryptionException
 import ru.vkysno.app.data.remote.NetworkErrorMapper
+import ru.vkysno.app.data.remote.PairingDiagnostics
 import ru.vkysno.app.data.remote.VkysnoApi
 import ru.vkysno.app.data.remote.dto.DeviceDto
 import ru.vkysno.app.data.remote.dto.HeartbeatRequestDto
@@ -35,6 +36,7 @@ class DeviceRepositoryImpl @Inject constructor(
     private val userTokenStore: SecureUserTokenStore,
     private val deviceDao: RegisteredDeviceDao,
     private val errorMapper: NetworkErrorMapper,
+    private val pairingDiagnostics: PairingDiagnostics,
 ) : DeviceRepository {
 
     override val registeredDevice: Flow<RegisteredDevice?> =
@@ -111,6 +113,8 @@ class DeviceRepositoryImpl @Inject constructor(
         return try {
             val response = api.pairDevice(request)
             if (!response.isSuccessful) {
+                // peekBody before errorBody() so Retrofit mapping still works.
+                pairingDiagnostics.logHttpFailure(response)
                 return Result.Failure(errorMapper.mapPairingError(response.code(), response.errorBody()))
             }
             val body = response.body()
@@ -134,10 +138,12 @@ class DeviceRepositoryImpl @Inject constructor(
                 return Result.Failure(AppError.TokenPersistFailed)
             }
 
+            // Success path intentionally does not log token / response body.
             Result.Success(entity.toDomain())
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            pairingDiagnostics.logNetworkFailure(e)
             Result.Failure(errorMapper.fromThrowable(e))
         }
     }

@@ -90,6 +90,7 @@ class OperatorConfirmPaymentUseCaseImplTest {
             deviceDao = db.registeredDeviceDao(),
             payloadFactory = payloadFactory,
             syncEngine = syncEngine,
+            syncCoordinator = io.mockk.mockk(relaxed = true),
         )
         seedSyncedOrder()
     }

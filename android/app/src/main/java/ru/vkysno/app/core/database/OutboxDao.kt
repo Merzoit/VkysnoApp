@@ -69,6 +69,20 @@ abstract class OutboxDao {
     abstract suspend fun countPendingOperations(): Int
 
     /**
+     * Earliest future backoff timestamp among reclaimable ops.
+     * Used by SyncWorker to schedule delayed WorkManager without busy polling.
+     */
+    @Query(
+        """
+        SELECT MIN(nextRetryAtEpochMs) FROM outbox_operation
+        WHERE status IN ('PENDING', 'RETRY_WAIT', 'UNKNOWN_RESULT')
+          AND nextRetryAtEpochMs IS NOT NULL
+          AND nextRetryAtEpochMs > :nowEpochMs
+        """,
+    )
+    abstract suspend fun getEarliestNextRetryAtEpochMs(nowEpochMs: Long): Long?
+
+    /**
      * Conditional atomic claim. Returns rows affected (1 = success, 0 = not claimed).
      * Does not mutate payload / payloadHash / operationId.
      */

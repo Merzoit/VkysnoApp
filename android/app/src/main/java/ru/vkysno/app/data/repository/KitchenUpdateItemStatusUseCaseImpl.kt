@@ -13,6 +13,7 @@ import ru.vkysno.app.core.database.VkysnoDatabase
 import ru.vkysno.app.core.sync.KitchenStatusPayloadFactory
 import ru.vkysno.app.core.sync.OutboxPayloadHasher
 import ru.vkysno.app.core.sync.SyncEngine
+import ru.vkysno.app.core.work.SyncCoordinator
 import ru.vkysno.app.domain.kitchen.KitchenUpdateItemStatusUseCase
 import ru.vkysno.app.domain.kitchen.KitchenUpdateResult
 import ru.vkysno.app.domain.model.AppError
@@ -31,6 +32,7 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
     private val deviceDao: RegisteredDeviceDao,
     private val payloadFactory: KitchenStatusPayloadFactory,
     private val syncEngine: SyncEngine,
+    private val syncCoordinator: SyncCoordinator,
 ) : KitchenUpdateItemStatusUseCase {
 
     override suspend fun execute(
@@ -55,6 +57,8 @@ class KitchenUpdateItemStatusUseCaseImpl @Inject constructor(
         }
         val operationId = enqueue.operationId
             ?: return KitchenUpdateResult.Failed(AppError.Unknown("operation_id missing after enqueue"))
+
+        syncCoordinator.requestSyncAfterEnqueue()
 
         try {
             syncEngine.flush()

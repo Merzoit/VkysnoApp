@@ -13,6 +13,7 @@ import ru.vkysno.app.core.database.VkysnoDatabase
 import ru.vkysno.app.core.sync.ConfirmPaymentPayloadFactory
 import ru.vkysno.app.core.sync.OutboxPayloadHasher
 import ru.vkysno.app.core.sync.SyncEngine
+import ru.vkysno.app.core.work.SyncCoordinator
 import ru.vkysno.app.domain.model.AppError
 import ru.vkysno.app.domain.model.ConfirmPaymentDraft
 import ru.vkysno.app.domain.model.OrderSummary
@@ -29,6 +30,7 @@ class OperatorConfirmPaymentUseCaseImpl @Inject constructor(
     private val deviceDao: RegisteredDeviceDao,
     private val payloadFactory: ConfirmPaymentPayloadFactory,
     private val syncEngine: SyncEngine,
+    private val syncCoordinator: SyncCoordinator,
 ) : OperatorConfirmPaymentUseCase {
 
     override suspend fun execute(
@@ -53,6 +55,8 @@ class OperatorConfirmPaymentUseCaseImpl @Inject constructor(
                 OperatorConfirmResult.Failed(enqueueError)
             }
         }
+
+        syncCoordinator.requestSyncAfterEnqueue()
 
         try {
             syncEngine.flush()

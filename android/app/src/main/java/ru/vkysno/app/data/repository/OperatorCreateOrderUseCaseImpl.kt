@@ -15,6 +15,7 @@ import ru.vkysno.app.core.database.VkysnoDatabase
 import ru.vkysno.app.core.sync.CreateOrderPayloadFactory
 import ru.vkysno.app.core.sync.OutboxPayloadHasher
 import ru.vkysno.app.core.sync.SyncEngine
+import ru.vkysno.app.core.work.SyncCoordinator
 import ru.vkysno.app.domain.model.AppError
 import ru.vkysno.app.domain.model.CreateOrderDraft
 import ru.vkysno.app.domain.model.OrderSummary
@@ -31,6 +32,7 @@ class OperatorCreateOrderUseCaseImpl @Inject constructor(
     private val deviceDao: RegisteredDeviceDao,
     private val payloadFactory: CreateOrderPayloadFactory,
     private val syncEngine: SyncEngine,
+    private val syncCoordinator: SyncCoordinator,
 ) : OperatorCreateOrderUseCase {
 
     override suspend fun execute(draft: CreateOrderDraft): OperatorCreateResult {
@@ -42,6 +44,9 @@ class OperatorCreateOrderUseCaseImpl @Inject constructor(
         if (enqueueError != null) {
             return OperatorCreateResult.Failed(enqueueError)
         }
+
+        // After successful Room commit — durable background sync (coexists with flush below).
+        syncCoordinator.requestSyncAfterEnqueue()
 
         try {
             syncEngine.flush()

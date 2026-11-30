@@ -86,6 +86,7 @@ class OperatorCreateOrderUseCaseImplTest {
             deviceDao = db.registeredDeviceDao(),
             payloadFactory = CreateOrderPayloadFactory(moshi),
             syncEngine = syncEngine,
+            syncCoordinator = io.mockk.mockk(relaxed = true),
         )
     }
 

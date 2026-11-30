@@ -23,6 +23,7 @@ import ru.vkysno.app.core.datastore.AppPreferences
 import ru.vkysno.app.core.security.SecureDeviceTokenStore
 import ru.vkysno.app.core.security.SecureUserTokenStore
 import ru.vkysno.app.data.remote.NetworkErrorMapper
+import ru.vkysno.app.data.remote.PairingDiagnostics
 import ru.vkysno.app.data.remote.VkysnoApi
 import ru.vkysno.app.data.remote.dto.DeviceDto
 import ru.vkysno.app.data.remote.dto.HeartbeatRequestDto
@@ -38,9 +39,9 @@ class DeviceRepositoryPairingTest {
     private val tokenStore = mockk<SecureDeviceTokenStore>(relaxed = true)
     private val userTokenStore = mockk<SecureUserTokenStore>(relaxed = true)
     private val dao = mockk<RegisteredDeviceDao>(relaxed = true)
-    private val errorMapper = NetworkErrorMapper(
-        Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build(),
-    )
+    private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+    private val errorMapper = NetworkErrorMapper(moshi)
+    private val pairingDiagnostics = PairingDiagnostics(moshi)
 
     private fun repository() = DeviceRepositoryImpl(
         api = api,
@@ -49,6 +50,7 @@ class DeviceRepositoryPairingTest {
         userTokenStore = userTokenStore,
         deviceDao = dao,
         errorMapper = errorMapper,
+        pairingDiagnostics = pairingDiagnostics,
     )
 
     private fun stubCommonFlows(pairedDevice: RegisteredDeviceEntity? = null, hasToken: Boolean = false) {

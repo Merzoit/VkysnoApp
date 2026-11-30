@@ -26,7 +26,7 @@
 | Room | Только `registered_device` (метаданные pairing). Device Token / JWT — **не** в Room |
 | Operator | `OperatorSession` — in-memory cart + frozen create/payment payloads |
 | Kitchen | `KitchenPendingOps` — in-memory; reconcile только для `unknownResult`; без optimistic update |
-| WorkManager | Только heartbeat |
+| WorkManager | Heartbeat + Outbox `SyncWorker` (этап 6.7) |
 | Repos | Menu / Order / Kitchen — network-only |
 
 **Вывод этапа 6.1:** offline-first потребует нового локального слоя и (на следующих этапах) согласованных sync-контрактов. Существующие REST-эндпоинты с per-operation idempotency — фундамент; их нельзя ломать.
@@ -617,7 +617,7 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 | **6.4** | Operator write-local create + enqueue Outbox; conflict UI | **Сделано** (см. §16) |
 | **6.5** | Durable payment outbox after synced create; audit-preserving confirm | **Сделано** (см. §17) |
 | **6.6** | Durable kitchen pending/outbox; migrate KitchenPendingOps → Room | **Сделано** (см. §18) |
-| **6.7** | WorkManager SyncWorker; connectivity/boot triggers | Далее |
+| **6.7** | WorkManager SyncWorker; connectivity/boot triggers; pairing diagnostics | **Сделано** (см. §19) |
 | **6.8** | (Backend, отдельный этап) sync push/pull/ack + server_events при необходимости | Далее |
 
 ---
@@ -626,7 +626,7 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 
 **Код:** `ru.vkysno.app.core.sync.SyncEngine` (+ `OutboxHttpSender`, `OutboxErrorClassifier`, `SyncBackoff`).  
 **DI:** Hilt `@Singleton`; `SyncClock` → `SystemSyncClock` в `DatabaseModule`.  
-**Вызов:** пока только явный `syncEngine.flush()` (UI/WorkManager/enqueue — следующие этапы).
+**Вызов:** `syncEngine.flush()` из UseCase (foreground) и из `SyncWorker` (WorkManager); общий process-wide Mutex.
 
 ### Что сделано
 - Process-wide `Mutex`; hold от claim до HTTP + Room persist.
@@ -641,11 +641,9 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 - Backoff: 2s×2^(n-1), cap 5 мин; `Retry-After` для 429.
 - Lease = 60s (≥ OkHttp 10+15s timeouts).
 
-### Что ещё не сделано
-- WorkManager / connectivity / boot auto-flush.
-- Enqueue из KitchenPendingOps.
-- Menu/kitchen pull в SyncEngine.
-- `kitchen_item_cache`.
+### Что ещё не сделано (после 6.7)
+- Menu/kitchen pull в SyncEngine / batch push-pull (6.8+).
+- Удаление ручного `flush()` из UseCase (пока сосуществует с Worker).
 
 ---
 
@@ -693,8 +691,8 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 - Admin показывает plaintext pairing code **один раз** при создании; в БД только SHA-256 `code_hash`.
 
 ### Вне этапа 6.5
-- WorkManager / connectivity auto-flush (6.7).
-- Kitchen Outbox (этап 6.6).
+- Kitchen Outbox (этап 6.6) — сделано.
+- WorkManager auto-flush (этап 6.7) — сделано.
 - Новые REST endpoints не добавлялись.
 
 ---
@@ -727,8 +725,77 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 - REST контракты не менялись; идемпотентность `KitchenStatusIdempotencyReceipt` уже достаточна.
 
 ### Вне этапа 6.6
-- WorkManager / ConnectivityManager auto-flush (6.7).
-- Параллельная отправка независимых ops в одном процессе.
+- WorkManager auto-flush (этап 6.7) — сделано.
+- Параллельная отправка независимых ops в одном процессе — по-прежнему запрещена.
+
+---
+
+## 19. WorkManager Auto-Sync + Pairing Diagnostics (этап 6.7)
+
+### Архитектура
+
+```
+Outbox enqueue (Room commit)
+        ↓
+SyncCoordinator.requestSyncAfterEnqueue()
+        ↓
+SyncScheduler (unique work KEEP / delayed REPLACE)
+        ↓
+WorkManager (NetworkType.CONNECTED)
+        ↓
+SyncWorker → SyncEngine.flush()   ← единственный HTTP Outbox path
+```
+
+| Компонент | Роль |
+|-----------|------|
+| **SyncWorker** | `CoroutineWorker` + Hilt; только вызывает `SyncEngine.flush()` |
+| **SyncScheduler** | Unique immediate (`vkysno_outbox_sync`, KEEP) + delayed (`vkysno_outbox_sync_delayed`, REPLACE) |
+| **SyncCoordinator** | DI facade: после enqueue / на cold start |
+| **SyncOutcomeMapper** | `AuthFailure` → `Result.failure()`; `Cancelled` → retry; иначе success |
+
+### Триггеры
+
+1. **После Room commit** Outbox (`ORDER_CREATE`, `ORDER_CONFIRM_PAYMENT`, `KITCHEN_ITEM_STATUS`) → `requestSyncAfterEnqueue()`.
+2. **Старт приложения** — `VkysnoApplication.onCreate` + `BootViewModel` reconcile → `ensurePendingSyncOnAppStart()` (только если есть reclaimable ops).
+3. **Восстановление сети** — WorkManager constraint `NetworkType.CONNECTED`; задача возобновляется без перезапуска приложения.
+4. **Reboot** — штатное восстановление WorkManager persisted work; Room сохраняет `operation_id` / payload / hash / dependsOn / status. Собственный `BootReceiver` **не** добавлялся.
+
+### Сеть (LAN без интернета)
+
+- Constraint: **`NetworkType.CONNECTED`** (любая сеть, включая Wi‑Fi/Ethernet без Internet).
+- **Не** используется `UNMETERED` и не требуется validated Internet.
+- Локальный сервер в LAN без выхода в Internet — допустимый сценарий синхронизации.
+
+### Backoff и AuthFailure
+
+- Worker не реализует собственный backoff: опирается на Outbox `nextRetryAtEpochMs` / `RETRY_WAIT`.
+- Если после flush очередь непуста, но нет ready ops → `scheduleDelayed(nextRetryAt - now)` (без busy-loop).
+- `SyncResult.StopReason.AuthFailure` (401/403) → `Result.failure()` — **без** бесконечных повторов с теми же credentials.
+- `CONFLICT` / `FAILED_FINAL` не входят в reclaimable set — повторно не шлются.
+- Ручной `flush()` в UseCase сохранён; сосуществует с Worker через общий Mutex (нет параллельной отправки).
+
+### Pairing diagnostics
+
+**Android** (`PairingDiagnostics`): при неуспехе `POST api/v1/devices/pair/` логирует `PAIRING_FAILED http=… endpoint=… body=…` через `peekBody()` (не ломает `errorBody()` / UI mapping). В debug — безопасное тело с redact `device_token`/JWT; request body и plaintext code **не** логируются.
+
+Пример (debug):
+
+```text
+PAIRING_FAILED http=400 endpoint=api/v1/devices/pair/ body={"code":["Invalid or unavailable pairing code."]}
+```
+
+**Django** (`apps.devices.pairing` logger): ожидаемые отказы — WARNING `PAIRING_REJECTED stage=… reason=…` (`code_not_found`, `code_expired`, `code_already_used`, `code_revoked`, `device_already_registered`, `serializer_invalid`); неожиданные — ERROR `PAIRING_FAILED` с traceback. HTTP-статусы и клиентские сообщения не менялись; plaintext code / token в логи не попадают.
+
+Пример:
+
+```text
+PAIRING_REJECTED stage=code_check reason=code_expired pairing_id=… device_id=…
+```
+
+### Вне этапа 6.7
+- Backend sync push/pull/ack (6.8).
+- Параллельная отправка Outbox.
+- Удаление ручного flush из UseCase.
 
 ---
 

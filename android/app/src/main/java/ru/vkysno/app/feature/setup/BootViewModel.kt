@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import ru.vkysno.app.core.work.SyncCoordinator
 import ru.vkysno.app.domain.repository.DeviceRepository
 import javax.inject.Inject
 
@@ -30,6 +31,7 @@ data class BootUiState(
 @HiltViewModel
 class BootViewModel @Inject constructor(
     private val deviceRepository: DeviceRepository,
+    private val syncCoordinator: SyncCoordinator,
 ) : ViewModel() {
 
     private val reconciliation = MutableStateFlow(ReconciliationState())
@@ -71,6 +73,8 @@ class BootViewModel @Inject constructor(
             }
             try {
                 deviceRepository.reconcileLocalRegistration()
+                // Restore Outbox push after process death / device reboot (WorkManager + cold start).
+                syncCoordinator.ensurePendingSyncOnAppStart()
                 reconciliation.update {
                     ReconciliationState(completed = true, failed = false, errorMessage = null)
                 }

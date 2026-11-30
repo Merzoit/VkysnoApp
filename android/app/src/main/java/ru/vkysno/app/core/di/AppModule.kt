@@ -29,7 +29,9 @@ import ru.vkysno.app.core.network.JwtAuthInterceptor
 import ru.vkysno.app.core.network.SafeHttpLoggingInterceptor
 import ru.vkysno.app.core.network.ServerUrlPolicyInterceptor
 import ru.vkysno.app.core.work.AndroidHeartbeatCoordinator
+import ru.vkysno.app.core.work.AndroidSyncCoordinator
 import ru.vkysno.app.core.work.HeartbeatCoordinator
+import ru.vkysno.app.core.work.SyncCoordinator
 import ru.vkysno.app.data.remote.VkysnoApi
 import ru.vkysno.app.data.repository.AuthRepositoryImpl
 import ru.vkysno.app.data.repository.DeviceRepositoryImpl
@@ -153,6 +155,10 @@ abstract class RepositoryModule {
     @Binds
     @Singleton
     abstract fun bindHeartbeatCoordinator(impl: AndroidHeartbeatCoordinator): HeartbeatCoordinator
+
+    @Binds
+    @Singleton
+    abstract fun bindSyncCoordinator(impl: AndroidSyncCoordinator): SyncCoordinator
 
     @Binds
     @Singleton

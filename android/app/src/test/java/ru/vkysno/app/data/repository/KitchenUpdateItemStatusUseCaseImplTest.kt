@@ -86,6 +86,7 @@ class KitchenUpdateItemStatusUseCaseImplTest {
             deviceDao = db.registeredDeviceDao(),
             payloadFactory = KitchenStatusPayloadFactory(moshi),
             syncEngine = syncEngine,
+            syncCoordinator = io.mockk.mockk(relaxed = true),
         )
     }
 

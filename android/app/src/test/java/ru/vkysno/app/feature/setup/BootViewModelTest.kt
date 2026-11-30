@@ -20,6 +20,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import ru.vkysno.app.core.work.SyncCoordinator
 import ru.vkysno.app.domain.repository.DeviceRepository
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -27,6 +28,7 @@ class BootViewModelTest {
 
     private val dispatcher = StandardTestDispatcher()
     private lateinit var repository: DeviceRepository
+    private lateinit var syncCoordinator: SyncCoordinator
     private val serverUrl = MutableStateFlow<String?>("http://192.168.1.10:8000")
     private val isPaired = MutableStateFlow(false)
 
@@ -34,6 +36,7 @@ class BootViewModelTest {
     fun setUp() {
         Dispatchers.setMain(dispatcher)
         repository = mockk(relaxed = true)
+        syncCoordinator = mockk(relaxed = true)
         every { repository.serverBaseUrl } returns serverUrl
         every { repository.isPaired } returns isPaired
     }
@@ -52,7 +55,7 @@ class BootViewModelTest {
             isPaired.value = false
         }
 
-        val viewModel = BootViewModel(repository)
+        val viewModel = BootViewModel(repository, syncCoordinator)
         viewModel.state.test {
             assertEquals(BootDestination.Loading, awaitItem().destination)
             advanceUntilIdle()
@@ -60,6 +63,7 @@ class BootViewModelTest {
             cancelAndIgnoreRemainingEvents()
         }
         coVerify(exactly = 1) { repository.reconcileLocalRegistration() }
+        io.mockk.verify(exactly = 1) { syncCoordinator.ensurePendingSyncOnAppStart() }
     }
 
     @Test
@@ -68,7 +72,7 @@ class BootViewModelTest {
         serverUrl.value = "http://192.168.1.10:8000"
         coEvery { repository.reconcileLocalRegistration() } returns Unit
 
-        val viewModel = BootViewModel(repository)
+        val viewModel = BootViewModel(repository, syncCoordinator)
         viewModel.state.test {
             assertEquals(BootDestination.Loading, awaitItem().destination)
             advanceUntilIdle()
@@ -83,7 +87,7 @@ class BootViewModelTest {
         serverUrl.value = "http://192.168.1.10:8000"
         coEvery { repository.reconcileLocalRegistration() } throws IllegalStateException("cleanup failed")
 
-        val viewModel = BootViewModel(repository)
+        val viewModel = BootViewModel(repository, syncCoordinator)
         viewModel.state.test {
             assertEquals(BootDestination.Loading, awaitItem().destination)
             advanceUntilIdle()
@@ -103,7 +107,7 @@ class BootViewModelTest {
         }
         isPaired.value = true
 
-        val viewModel = BootViewModel(repository)
+        val viewModel = BootViewModel(repository, syncCoordinator)
         viewModel.state.test {
             assertEquals(BootDestination.Loading, awaitItem().destination)
             // Still loading — reconcile not finished, even though isPaired=true.
@@ -120,7 +124,7 @@ class BootViewModelTest {
         isPaired.value = true
         coEvery { repository.reconcileLocalRegistration() } throws CancellationException("cancelled")
 
-        val viewModel = BootViewModel(repository)
+        val viewModel = BootViewModel(repository, syncCoordinator)
         viewModel.state.test {
             assertEquals(BootDestination.Loading, awaitItem().destination)
             advanceUntilIdle()
