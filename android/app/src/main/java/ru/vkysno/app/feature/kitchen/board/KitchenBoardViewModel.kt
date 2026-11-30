@@ -253,12 +253,37 @@ class KitchenBoardViewModel @Inject constructor(
         when (KitchenStatusErrorClassifier.classify(error)) {
             OperationErrorKind.UnknownOutcome -> {
                 pendingOps.markUnknown(itemId)
-                local.update {
-                    it.copy(
-                        actionMessage = "Результат смены статуса неизвестен. " +
-                            "Повторите то же действие — operation_id не изменится.",
-                        restOnline = error !is AppError.Unauthorized,
-                    )
+                // Now that the outcome is unknown, reconcile against authoritative state.
+                val serverItems = when (val fetched = kitchenRepository.getItem(itemId)) {
+                    is Result.Success -> {
+                        upsertItem(fetched.data)
+                        listOf(fetched.data)
+                    }
+                    is Result.Failure -> items.value
+                }
+                applyReconcile(serverItems)
+                if (pendingOps.get(itemId) == null) {
+                    local.update {
+                        it.copy(
+                            actionMessage = null,
+                            restOnline = error !is AppError.Unauthorized,
+                            lastUpdatedAt = Instant.now().toString(),
+                        )
+                    }
+                } else if (local.value.actionMessage == null ||
+                    local.value.actionMessage?.contains("незавершённая операция") != true
+                ) {
+                    local.update {
+                        it.copy(
+                            actionMessage = "Результат смены статуса неизвестен. " +
+                                "Повторите то же действие — operation_id не изменится.",
+                            restOnline = error !is AppError.Unauthorized,
+                        )
+                    }
+                } else {
+                    local.update {
+                        it.copy(restOnline = error !is AppError.Unauthorized)
+                    }
                 }
             }
             OperationErrorKind.IdempotencyConflict -> {

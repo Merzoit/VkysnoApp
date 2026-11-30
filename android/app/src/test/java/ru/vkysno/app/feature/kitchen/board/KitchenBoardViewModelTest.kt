@@ -5,6 +5,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -19,6 +20,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -90,6 +92,9 @@ class KitchenBoardViewModelTest {
         coEvery { kitchenRepository.loadBoard() } returns Result.Success(
             KitchenBoard("HOT", listOf(item())),
         )
+        coEvery { kitchenRepository.getItem(any()) } answers {
+            Result.Success(item(id = firstArg(), status = KitchenItemStatus.NEW))
+        }
     }
 
     @After
@@ -296,5 +301,42 @@ class KitchenBoardViewModelTest {
         assertTrue(ui.unknownResult)
         assertEquals(listOf(KitchenItemStatus.PREPARING), ui.actions)
         assertFalse(ui.actions.contains(KitchenItemStatus.CANCELLED))
+    }
+
+    @Test
+    fun `in-flight pending survives target snapshot until unknown then reconciles`() = runTest(dispatcher) {
+        val updateResult = CompletableDeferred<Result<KitchenItem>>()
+        coEvery { kitchenRepository.updateStatus(any()) } coAnswers { updateResult.await() }
+
+        val vm = createVm()
+        subscribe(vm)
+
+        vm.changeStatus("item-1", KitchenItemStatus.PREPARING)
+        advanceUntilIdle()
+
+        val pendingDuringFlight = pendingOps.get("item-1")
+        assertNotNull(pendingDuringFlight)
+        assertFalse(pendingDuringFlight!!.unknownResult)
+        val opId = pendingDuringFlight.operationId
+
+        coEvery { kitchenRepository.loadBoard() } returns Result.Success(
+            KitchenBoard("HOT", listOf(item(status = KitchenItemStatus.PREPARING))),
+        )
+        vm.refresh()
+        advanceUntilIdle()
+
+        // Snapshot already shows PREPARING, but REST update is still in-flight — keep pending.
+        assertEquals(opId, pendingOps.get("item-1")!!.operationId)
+        assertFalse(pendingOps.get("item-1")!!.unknownResult)
+
+        coEvery { kitchenRepository.getItem("item-1") } returns Result.Success(
+            item(status = KitchenItemStatus.PREPARING),
+        )
+        updateResult.complete(Result.Failure(AppError.Network("down")))
+        advanceUntilIdle()
+
+        // After unknown classification, reconciliation against confirmed target clears pending.
+        assertNull(pendingOps.get("item-1"))
+        assertEquals(KitchenItemStatus.PREPARING, vm.state.value.preparingItems.single().item.status)
     }
 }

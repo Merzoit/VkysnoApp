@@ -1,6 +1,7 @@
 package ru.vkysno.app.feature.kitchen
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -115,5 +116,19 @@ class KitchenPendingOpsTest {
         assertTrue(blocked is BeginStatusOpResult.BlockedByPendingOperation)
         assertEquals(first.op.operationId, ops.get("item-1")!!.operationId)
         assertEquals(KitchenItemStatus.PREPARING, ops.get("item-1")!!.targetStatus)
+    }
+
+    @Test
+    fun `in-flight op is not cleared by snapshot that already shows target`() {
+        val ops = KitchenPendingOps()
+        val created = ops.beginOrReuse("item-1", KitchenItemStatus.PREPARING, KitchenItemStatus.NEW)
+            as BeginStatusOpResult.Created
+        assertFalse(created.op.unknownResult)
+
+        val result = ops.reconcileWithItems(listOf(item("item-1", KitchenItemStatus.PREPARING)))
+        assertTrue(result.clearedItemIds.isEmpty())
+        assertTrue(result.ambiguousItemIds.isEmpty())
+        assertEquals(created.op.operationId, ops.get("item-1")!!.operationId)
+        assertFalse(ops.get("item-1")!!.unknownResult)
     }
 }

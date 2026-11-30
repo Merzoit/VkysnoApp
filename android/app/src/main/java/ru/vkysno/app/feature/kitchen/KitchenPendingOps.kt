@@ -99,7 +99,12 @@ class KitchenPendingOps @Inject constructor() {
     }
 
     /**
-     * Reconcile unfinished ops against authoritative server item states.
+     * Reconcile only ops whose REST outcome is already classified as unknown.
+     * In-flight ops (unknownResult=false) must not be cleared by a concurrent snapshot,
+     * otherwise a later Network/Timeout cannot retry with the same operation_id.
+     * Idempotency-conflict ops are never auto-cleared.
+     *
+     * For unknown ops:
      * - status == target → confirmed, clear
      * - status == baseline → not applied yet, keep for identical retry
      * - otherwise → ambiguous, keep pending and report
@@ -111,6 +116,7 @@ class KitchenPendingOps @Inject constructor() {
         val ambiguous = mutableListOf<String>()
         for ((itemId, op) in ops.toMap()) {
             if (op.idempotencyConflict) continue
+            if (!op.unknownResult) continue
             val item = byId[itemId] ?: continue
             when {
                 item.status == op.targetStatus -> {
