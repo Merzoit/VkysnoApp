@@ -13,7 +13,12 @@ import dagger.hilt.components.SingletonComponent
 import okhttp3.OkHttpClient
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
+import ru.vkysno.app.core.database.LocalOrderDao
+import ru.vkysno.app.core.database.MenuCacheDao
+import ru.vkysno.app.core.database.Migrations
+import ru.vkysno.app.core.database.OutboxDao
 import ru.vkysno.app.core.database.RegisteredDeviceDao
+import ru.vkysno.app.core.database.SyncStateDao
 import ru.vkysno.app.core.database.VkysnoDatabase
 import ru.vkysno.app.core.network.AuthInterceptor
 import ru.vkysno.app.core.network.DynamicBaseUrlInterceptor
@@ -95,6 +100,7 @@ object DatabaseModule {
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): VkysnoDatabase =
         Room.databaseBuilder(context, VkysnoDatabase::class.java, "vkysno.db")
+            .addMigrations(*Migrations.ALL)
             // No destructive fallback — missing migrations must fail loudly.
             .build()
 
@@ -102,6 +108,22 @@ object DatabaseModule {
     @Singleton
     fun provideRegisteredDeviceDao(db: VkysnoDatabase): RegisteredDeviceDao =
         db.registeredDeviceDao()
+
+    @Provides
+    @Singleton
+    fun provideMenuCacheDao(db: VkysnoDatabase): MenuCacheDao = db.menuCacheDao()
+
+    @Provides
+    @Singleton
+    fun provideLocalOrderDao(db: VkysnoDatabase): LocalOrderDao = db.localOrderDao()
+
+    @Provides
+    @Singleton
+    fun provideOutboxDao(db: VkysnoDatabase): OutboxDao = db.outboxDao()
+
+    @Provides
+    @Singleton
+    fun provideSyncStateDao(db: VkysnoDatabase): SyncStateDao = db.syncStateDao()
 }
 
 @Module

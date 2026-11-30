@@ -1,0 +1,28 @@
+package ru.vkysno.app.core.database
+
+/** Local order sync lifecycle — not payment or cooking status. */
+enum class LocalOrderSyncStatus {
+    DRAFT,
+    PENDING_SYNC,
+    SYNCED,
+    CONFLICT,
+    FAILED_FINAL,
+}
+
+/** Durable outbox operation lifecycle (see docs/OFFLINE_SYNC_ARCHITECTURE.md §5). */
+enum class OutboxStatus {
+    PENDING,
+    IN_PROGRESS,
+    RETRY_WAIT,
+    CONFIRMED,
+    FAILED_FINAL,
+    CONFLICT,
+    UNKNOWN_RESULT,
+}
+
+/** MVP outbox operation types. */
+enum class OutboxOperationType {
+    ORDER_CREATE,
+    ORDER_CONFIRM_PAYMENT,
+    KITCHEN_ITEM_STATUS,
+}

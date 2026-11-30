@@ -1,0 +1,43 @@
+package ru.vkysno.app.core.database
+
+import androidx.room.Entity
+import androidx.room.Index
+import androidx.room.PrimaryKey
+
+/**
+ * Durable outbox row. [operationId], [payload], and [payloadHash] are immutable after insert.
+ * Retries must reuse the same identity and body — never mint a new operation_id.
+ *
+ * Do not put Device Token / JWT into [payload].
+ */
+@Entity(
+    tableName = "outbox_operation",
+    indices = [
+        Index(value = ["status"]),
+        Index(value = ["nextRetryAtEpochMs"]),
+        Index(value = ["entityId"]),
+        Index(value = ["deviceId"]),
+        Index(value = ["dependsOnOperationId"]),
+        Index(value = ["status", "nextRetryAtEpochMs"]),
+    ],
+)
+data class OutboxOperationEntity(
+    @PrimaryKey val operationId: String,
+    val deviceId: String,
+    val operationType: OutboxOperationType,
+    /** Order UUID or kitchen item UUID. */
+    val entityId: String,
+    /** Exact serialized REST request body. */
+    val payload: String,
+    val payloadHash: String,
+    val createdAtEpochMs: Long,
+    val retryCount: Int = 0,
+    val nextRetryAtEpochMs: Long? = null,
+    val status: OutboxStatus = OutboxStatus.PENDING,
+    val lastError: String? = null,
+    val serverResult: String? = null,
+    val dependsOnOperationId: String? = null,
+    val claimedAtEpochMs: Long? = null,
+    val claimedBy: String? = null,
+    val leaseUntilEpochMs: Long? = null,
+)
