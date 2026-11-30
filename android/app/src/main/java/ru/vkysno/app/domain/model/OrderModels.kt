@@ -62,6 +62,8 @@ data class PendingOrderOperation(
     val paymentReference: String? = null,
     val unknownPaymentResult: Boolean = false,
     val paymentIdempotencyConflict: Boolean = false,
+    /** Payment outbox enqueued; waiting for send / ack (distinct from unknown HTTP). */
+    val awaitingPaymentSync: Boolean = false,
 ) {
     val isCreateStarted: Boolean get() = true
     /** Locally committed and/or server-confirmed create. */

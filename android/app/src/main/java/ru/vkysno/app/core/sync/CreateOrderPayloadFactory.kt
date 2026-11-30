@@ -45,4 +45,6 @@ class CreateOrderPayloadFactory @Inject constructor(
         )
 
     fun toJson(draft: CreateOrderDraft): String = adapter.toJson(toDto(draft))
+
+    fun fromJson(payload: String): CreateOrderRequestDto? = adapter.fromJson(payload)
 }

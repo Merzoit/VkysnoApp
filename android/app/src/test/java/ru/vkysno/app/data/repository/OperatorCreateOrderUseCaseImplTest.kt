@@ -157,9 +157,11 @@ class OperatorCreateOrderUseCaseImplTest {
         coEvery { api.createOrder(any()) } throws java.net.SocketTimeoutException("t")
         val draft = draft()
         val result = useCase.execute(draft)
-        assertTrue(result is OperatorCreateResult.AwaitingSync)
+        // Timeout → outbox UNKNOWN_RESULT (distinct from plain AwaitingSync).
+        assertTrue(result is OperatorCreateResult.UnknownResult)
         assertEquals("UNPAID", db.localOrderDao().getOrder(draft.orderId)!!.paymentStatus)
         assertEquals(LocalOrderSyncStatus.PENDING_SYNC, db.localOrderDao().getOrder(draft.orderId)!!.syncStatus)
+        assertEquals(OutboxStatus.UNKNOWN_RESULT, db.outboxDao().getById(draft.operationId)!!.status)
         assertNull(db.outboxDao().getByEntityId(draft.orderId).firstOrNull { it.operationType.name.contains("PAYMENT") })
     }
 
@@ -171,6 +173,36 @@ class OperatorCreateOrderUseCaseImplTest {
         assertNull(useCase.enqueueIfNeeded(draft))
         assertEquals(1, db.localOrderDao().getAllOrders().size)
         assertEquals(1, db.outboxDao().getByEntityId(draft.orderId).size)
+    }
+
+    @Test
+    fun doubleEnqueue_mismatchedOperationId_detected() = runBlocking {
+        val draft = draft(op = "op-1")
+        assertNull(useCase.enqueueIfNeeded(draft))
+        val bad = draft(op = "op-2", orderId = "ord-1")
+        val err = useCase.enqueueIfNeeded(bad)
+        assertNotNull(err)
+        assertEquals(1, db.outboxDao().getByEntityId("ord-1").size)
+    }
+
+    @Test
+    fun doubleEnqueue_mismatchedEntityId_detected() = runBlocking {
+        val draft = draft(op = "op-1", orderId = "ord-1")
+        assertNull(useCase.enqueueIfNeeded(draft))
+        // Same operationId pointing at different order id.
+        val bad = draft(op = "op-1", orderId = "ord-other")
+        val err = useCase.enqueueIfNeeded(bad)
+        assertNotNull(err)
+        assertNull(db.localOrderDao().getOrder("ord-other"))
+    }
+
+    @Test
+    fun doubleEnqueue_payloadHashMismatch_detected() = runBlocking {
+        val draft = draft(op = "op-1", price = 100)
+        assertNull(useCase.enqueueIfNeeded(draft))
+        val bad = draft(op = "op-1", price = 999)
+        val err = useCase.enqueueIfNeeded(bad)
+        assertNotNull(err)
     }
 
     @Test

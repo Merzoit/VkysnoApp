@@ -615,7 +615,7 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 | **6.2** | Room schema: menu cache, local_order/items, outbox, sync_state; migrations; DAO | **Сделано** |
 | **6.3** | SyncEngine: outbox push (mutex, claim, recovery, backoff) | **Сделано** (см. §15) |
 | **6.4** | Operator write-local create + enqueue Outbox; conflict UI | **Сделано** (см. §16) |
-| **6.5** | Durable payment outbox after synced create; audit-preserving confirm | Далее |
+| **6.5** | Durable payment outbox after synced create; audit-preserving confirm | **Сделано** (см. §17) |
 | **6.6** | Durable kitchen pending/outbox; migrate KitchenPendingOps → Room | Далее |
 | **6.7** | WorkManager SyncWorker; connectivity/boot triggers | Далее |
 | **6.8** | (Backend, отдельный этап) sync push/pull/ack + server_events при необходимости | Далее |
@@ -646,7 +646,6 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 - Enqueue из KitchenPendingOps.
 - Menu/kitchen pull в SyncEngine.
 - `kitchen_item_cache`.
-- Payment Outbox (этап 6.5).
 
 ---
 
@@ -660,12 +659,43 @@ Batch `/sync/push` — **будущий** контракт (`docs/SYNC.md`); н�
 2. Одна Room-транзакция: `LocalOrder` (`PENDING_SYNC`, `UNPAID`) + items (snapshots) + Outbox `ORDER_CREATE` (`PENDING`).
 3. Payload = точный JSON `CreateOrderRequestDto`; `payloadHash` = SHA-256(UTF-8 payload) один раз при enqueue.
 4. `SyncEngine.flush()`; UI: awaiting sync / SYNCED номер / CONFLICT без silent price change.
-5. Оплата по-прежнему только online `confirm-payment` и **только после** server SYNCED (не в этом этапе Outbox payment).
 
-### Инварианты
+### Инварианты (усилены в 6.5)
 - Повторный tap не mint-ит новые UUID (idempotent enqueue по `operationId` / `orderUuid`).
+- Повторный enqueue внутри Room-транзакции сверяет order/outbox ids, тип, entityId, payloadHash и `payload.operation_id`/`id`.
+- Несоответствие / частичное состояние → controlled conflict, без новой операции и без HTTP.
 - SyncEngine отклоняет `PAYLOAD_HASH_MISMATCH` / `PAYLOAD_OPERATION_ID_MISMATCH` без HTTP.
 - Create ≠ paid.
+- UI различает `AwaitingSync` и `UnknownResult` (`RecoveryUiKind.AwaitingSync` vs `UnknownOutcome`).
+
+---
+
+## 17. Durable Payment Outbox + recovery (этап 6.5)
+
+**Код:** `OperatorConfirmPaymentUseCase` / `OperatorConfirmPaymentUseCaseImpl`, `ConfirmPaymentPayloadFactory`, `OperatorSessionRestorer`.  
+**UI:** `PaymentViewModel.confirmPayment()` → Outbox `ORDER_CONFIRM_PAYMENT` (не прямой `OrderRepository.confirmPayment`).
+
+### Payment поток
+1. Только после `LocalOrder.SYNCED` + явный checkbox оператора.
+2. Freeze `payment_operation_id` / `paid_at` / method / reference в `OperatorSession`.
+3. Одна Room-транзакция: Outbox `ORDER_CONFIRM_PAYMENT` (`dependsOnOperationId` = create op, `PENDING`); `LocalOrder.paymentStatus` остаётся `UNPAID`.
+4. Payload = точный JSON `ConfirmPaymentRequestDto`; `payloadHash` = SHA-256 один раз.
+5. `SyncEngine.flush()` → HTTP `/api/v1/orders/{id}/confirm-payment/`; mirror `PAID` только после `CONFIRMED`.
+6. `UNKNOWN_RESULT` / conflict: повтор той же записи; новая payment-операция не создаётся, пока активна предыдущая.
+
+### Recovery после перезапуска
+- `OperatorSessionRestorer.hydrateIfNeeded()` читает unfinished `LocalOrder` + Outbox.
+- Восстанавливает pending create/payment **без** новых UUID.
+- После server ack UI показывает серверный номер; оплата разблокируется только при SYNCED.
+
+### Backend (сопутствующее)
+- Общий `apps.devices.services.pairing.create_pairing_code` для API и Django Admin.
+- Admin показывает plaintext pairing code **один раз** при создании; в БД только SHA-256 `code_hash`.
+
+### Вне этапа 6.5
+- WorkManager / connectivity auto-flush (6.7).
+- Kitchen Outbox (6.6).
+- Новые REST endpoints не добавлялись.
 
 ---
 

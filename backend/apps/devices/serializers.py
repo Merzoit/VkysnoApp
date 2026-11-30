@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from datetime import timedelta
-
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
@@ -11,10 +9,9 @@ from apps.devices.models import (
     DevicePairingCode,
     DeviceType,
     generate_device_token,
-    generate_pairing_code,
     hash_secret,
 )
-from apps.kitchen.models import KitchenStation
+from apps.devices.services.pairing import PairingCodeCreateError, create_pairing_code
 
 # Do not distinguish invalid / expired / used — reduces code enumeration signal.
 PAIRING_CODE_ERROR = "Invalid or unavailable pairing code."
@@ -50,38 +47,37 @@ class CreatePairingCodeSerializer(serializers.Serializer):
     ttl_minutes = serializers.IntegerField(min_value=1, max_value=24 * 60, default=30)
 
     def validate(self, attrs):
+        # Station resolution happens in create_pairing_code; keep field keys for API errors.
         device_type = attrs["device_type"]
         station_code = attrs.get("kitchen_station_code") or ""
-        if device_type == DeviceType.KITCHEN:
-            if not station_code:
-                raise serializers.ValidationError(
-                    {"kitchen_station_code": "Required for KITCHEN devices."}
-                )
-            try:
-                attrs["kitchen_station"] = KitchenStation.objects.get(
-                    code=station_code, is_active=True
-                )
-            except KitchenStation.DoesNotExist as exc:
-                raise serializers.ValidationError(
-                    {"kitchen_station_code": "Unknown or inactive station."}
-                ) from exc
-        else:
-            attrs["kitchen_station"] = None
+        if device_type == DeviceType.KITCHEN and not station_code:
+            raise serializers.ValidationError(
+                {"kitchen_station_code": "Required for KITCHEN devices."}
+            )
+        if device_type != DeviceType.KITCHEN:
+            attrs["kitchen_station_code"] = ""
         return attrs
 
     def create(self, validated_data):
-        raw_code = generate_pairing_code()
-        role = DevicePairingCode.resolve_role(validated_data["device_type"])
-        pairing = DevicePairingCode.objects.create(
-            code_hash=hash_secret(raw_code),
-            device_type=validated_data["device_type"],
-            kitchen_station=validated_data.get("kitchen_station"),
-            role=role,
-            expires_at=timezone.now() + timedelta(minutes=validated_data["ttl_minutes"]),
-            created_by=self.context["request"].user,
-            name_hint=validated_data.get("name_hint") or "",
-        )
-        pairing._raw_code = raw_code  # noqa: SLF001 — one-time plaintext for response
+        try:
+            result = create_pairing_code(
+                device_type=validated_data["device_type"],
+                created_by=self.context["request"].user,
+                ttl_minutes=validated_data["ttl_minutes"],
+                name_hint=validated_data.get("name_hint") or "",
+                kitchen_station_code=validated_data.get("kitchen_station_code") or None,
+            )
+        except PairingCodeCreateError as exc:
+            messages = getattr(exc, "message_dict", None) or {"non_field_errors": exc.messages}
+            # Map shared service key → API field name.
+            if "kitchen_station" in messages:
+                messages = {
+                    **{k: v for k, v in messages.items() if k != "kitchen_station"},
+                    "kitchen_station_code": messages["kitchen_station"],
+                }
+            raise serializers.ValidationError(messages) from exc
+        pairing = result.pairing
+        pairing._raw_code = result.raw_code  # noqa: SLF001 — one-time plaintext for response
         return pairing
 
 

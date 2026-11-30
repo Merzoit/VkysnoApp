@@ -17,7 +17,8 @@ import javax.inject.Singleton
 
 /**
  * In-memory operator cart and pending create/payment operation state.
- * Create goes through Room LocalOrder + Outbox (stage 6.4); cart freeze stays in memory.
+ * Durable truth lives in Room (LocalOrder + Outbox); use [OperatorSessionRestorer]
+ * after process death. Create/payment go through use cases → Outbox → SyncEngine.
  */
 @Singleton
 class OperatorSession @Inject constructor() {
@@ -91,9 +92,25 @@ class OperatorSession @Inject constructor() {
         return created
     }
 
+    /** Restore durable pending op after reboot — never mint new UUIDs. */
+    fun restorePending(operation: PendingOrderOperation) {
+        if (_pending.value != null) return
+        _pending.value = operation
+    }
+
+    fun restoreCart(cart: CartSnapshot) {
+        if (_pending.value != null && _cart.value.isEmpty) {
+            _cart.value = freezeCart(cart)
+        }
+    }
+
     fun markCreateUnknown() {
         _pending.update {
-            it?.copy(unknownCreateResult = true, createIdempotencyConflict = false)
+            it?.copy(
+                unknownCreateResult = true,
+                awaitingSync = false,
+                createIdempotencyConflict = false,
+            )
         }
     }
 
@@ -177,6 +194,8 @@ class OperatorSession @Inject constructor() {
             paymentMethod = paymentMethod,
             paymentReference = paymentReference,
             paymentIdempotencyConflict = false,
+            awaitingPaymentSync = false,
+            unknownPaymentResult = false,
         )
         _pending.value = started
         return started
@@ -184,13 +203,31 @@ class OperatorSession @Inject constructor() {
 
     fun markPaymentUnknown() {
         _pending.update {
-            it?.copy(unknownPaymentResult = true, paymentIdempotencyConflict = false)
+            it?.copy(
+                unknownPaymentResult = true,
+                awaitingPaymentSync = false,
+                paymentIdempotencyConflict = false,
+            )
+        }
+    }
+
+    fun markPaymentAwaitingSync() {
+        _pending.update {
+            it?.copy(
+                awaitingPaymentSync = true,
+                unknownPaymentResult = false,
+                paymentIdempotencyConflict = false,
+            )
         }
     }
 
     fun markPaymentIdempotencyConflict() {
         _pending.update {
-            it?.copy(paymentIdempotencyConflict = true, unknownPaymentResult = false)
+            it?.copy(
+                paymentIdempotencyConflict = true,
+                unknownPaymentResult = false,
+                awaitingPaymentSync = false,
+            )
         }
     }
 
@@ -208,6 +245,7 @@ class OperatorSession @Inject constructor() {
                 paymentReference = null,
                 unknownPaymentResult = false,
                 paymentIdempotencyConflict = false,
+                awaitingPaymentSync = false,
             )
         }
     }

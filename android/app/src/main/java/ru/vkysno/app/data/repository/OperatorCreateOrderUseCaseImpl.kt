@@ -55,80 +55,157 @@ class OperatorCreateOrderUseCaseImpl @Inject constructor(
     }
 
     /**
-     * Idempotent: if LocalOrder + Outbox already exist for this draft, skip insert.
-     * Order + items + Outbox are written in one transaction.
+     * Idempotent enqueue with integrity verification inside one Room transaction.
+     * Matching LocalOrder + Outbox are reused; mismatch / partial state → conflict error
+     * (no new operation, no HTTP).
      */
     suspend fun enqueueIfNeeded(draft: CreateOrderDraft): AppError? {
-        val existingOrder = localOrderDao.getOrder(draft.orderId)
-        val existingOp = outboxDao.getById(draft.operationId)
-        if (existingOrder != null && existingOp != null) {
-            return null
-        }
-        if (existingOrder != null || existingOp != null) {
-            return AppError.Unknown(
-                "Несогласованное локальное состояние create (order/outbox). Требуется разбор.",
-            )
-        }
-
-        val deviceId = deviceDao.get()?.id
-            ?: return AppError.Unauthorized
-
-        val payload = payloadFactory.toJson(draft)
-        val payloadHash = OutboxPayloadHasher.sha256Hex(payload)
-        val now = System.currentTimeMillis()
-
-        val order = LocalOrderEntity(
-            orderUuid = draft.orderId,
-            serverNumber = null,
-            syncStatus = LocalOrderSyncStatus.PENDING_SYNC,
-            paymentStatus = "UNPAID",
-            previewTotalKopecks = draft.items.sumOf { it.unitPriceKopecks * it.quantity },
-            serverTotalKopecks = null,
-            menuVersion = draft.menuVersion,
-            clientCreatedAt = draft.clientCreatedAt,
-            createOperationId = draft.operationId,
-            createPayloadHash = payloadHash,
-            createdAtEpochMs = now,
-            updatedAtEpochMs = now,
-        )
-        val items = draft.items.map { item ->
-            LocalOrderItemEntity(
-                itemUuid = item.itemId,
-                orderUuid = draft.orderId,
-                productId = item.productId,
-                productNameSnapshot = item.productName,
-                unitPriceKopecks = item.unitPriceKopecks,
-                kitchenStationId = item.kitchenStationCode,
-                kitchenStationCode = item.kitchenStationCode,
-                quantity = item.quantity,
-                comment = item.comment,
-                menuVersion = item.menuVersion,
-            )
-        }
-        val outbox = OutboxOperationEntity(
-            operationId = draft.operationId,
-            deviceId = deviceId,
-            operationType = OutboxOperationType.ORDER_CREATE,
-            entityId = draft.orderId,
-            payload = payload,
-            payloadHash = payloadHash,
-            createdAtEpochMs = now,
-            status = OutboxStatus.PENDING,
-        )
+        val expectedPayload = payloadFactory.toJson(draft)
+        val expectedHash = OutboxPayloadHasher.sha256Hex(expectedPayload)
 
         return try {
             database.withTransaction {
-                localOrderDao.insertOrder(order)
-                localOrderDao.insertItems(items)
-                outboxDao.insert(outbox)
+                val existingOrder = localOrderDao.getOrder(draft.orderId)
+                val existingOp = outboxDao.getById(draft.operationId)
+
+                when {
+                    existingOrder != null && existingOp != null -> {
+                        verifyExistingCreate(draft, existingOrder, existingOp, expectedHash)
+                            ?.let { throw EnqueueConflictException(it) }
+                        // Fully matching — reuse without insert.
+                        null
+                    }
+                    existingOrder != null || existingOp != null -> {
+                        throw EnqueueConflictException(
+                            AppError.Conflict(
+                                code = "LOCAL_STATE_CONFLICT",
+                                message = "Несогласованное локальное состояние create (order/outbox).",
+                            ),
+                        )
+                    }
+                    else -> {
+                        // Also reject if another create outbox already exists for this entity.
+                        val otherOps = outboxDao.getByEntityId(draft.orderId)
+                            .filter { it.operationType == OutboxOperationType.ORDER_CREATE }
+                        if (otherOps.isNotEmpty()) {
+                            throw EnqueueConflictException(
+                                AppError.Conflict(
+                                    code = "LOCAL_STATE_CONFLICT",
+                                    message = "Для заказа уже есть другая create-операция.",
+                                ),
+                            )
+                        }
+
+                        val deviceId = deviceDao.get()?.id
+                            ?: throw EnqueueConflictException(AppError.Unauthorized)
+
+                        val now = System.currentTimeMillis()
+                        val order = LocalOrderEntity(
+                            orderUuid = draft.orderId,
+                            serverNumber = null,
+                            syncStatus = LocalOrderSyncStatus.PENDING_SYNC,
+                            paymentStatus = "UNPAID",
+                            previewTotalKopecks = draft.items.sumOf {
+                                it.unitPriceKopecks * it.quantity
+                            },
+                            serverTotalKopecks = null,
+                            menuVersion = draft.menuVersion,
+                            clientCreatedAt = draft.clientCreatedAt,
+                            createOperationId = draft.operationId,
+                            createPayloadHash = expectedHash,
+                            createdAtEpochMs = now,
+                            updatedAtEpochMs = now,
+                        )
+                        val items = draft.items.map { item ->
+                            LocalOrderItemEntity(
+                                itemUuid = item.itemId,
+                                orderUuid = draft.orderId,
+                                productId = item.productId,
+                                productNameSnapshot = item.productName,
+                                unitPriceKopecks = item.unitPriceKopecks,
+                                kitchenStationId = item.kitchenStationCode,
+                                kitchenStationCode = item.kitchenStationCode,
+                                quantity = item.quantity,
+                                comment = item.comment,
+                                menuVersion = item.menuVersion,
+                            )
+                        }
+                        val outbox = OutboxOperationEntity(
+                            operationId = draft.operationId,
+                            deviceId = deviceId,
+                            operationType = OutboxOperationType.ORDER_CREATE,
+                            entityId = draft.orderId,
+                            payload = expectedPayload,
+                            payloadHash = expectedHash,
+                            createdAtEpochMs = now,
+                            status = OutboxStatus.PENDING,
+                        )
+                        localOrderDao.insertOrder(order)
+                        localOrderDao.insertItems(items)
+                        outboxDao.insert(outbox)
+                        null
+                    }
+                }
             }
-            null
         } catch (e: CancellationException) {
             throw e
+        } catch (e: EnqueueConflictException) {
+            e.error
         } catch (e: Exception) {
             AppError.Unknown("Не удалось сохранить заказ локально: ${e.message}")
         }
     }
+
+    private fun verifyExistingCreate(
+        draft: CreateOrderDraft,
+        order: LocalOrderEntity,
+        op: OutboxOperationEntity,
+        expectedHash: String,
+    ): AppError? {
+        if (order.orderUuid != draft.orderId) {
+            return mismatch("orderUuid")
+        }
+        if (order.createOperationId != draft.operationId) {
+            return mismatch("createOperationId")
+        }
+        if (op.operationId != draft.operationId) {
+            return mismatch("operationId")
+        }
+        if (op.operationType != OutboxOperationType.ORDER_CREATE) {
+            return mismatch("operationType")
+        }
+        if (op.entityId != draft.orderId) {
+            return mismatch("entityId")
+        }
+        val storedHash = OutboxPayloadHasher.sha256Hex(op.payload)
+        if (storedHash != op.payloadHash) {
+            return AppError.Conflict(
+                code = "PAYLOAD_HASH_MISMATCH",
+                message = "Сохранённый payload не совпадает с payloadHash.",
+            )
+        }
+        if (op.payloadHash != expectedHash || order.createPayloadHash != expectedHash) {
+            return AppError.Conflict(
+                code = "LOCAL_STATE_CONFLICT",
+                message = "Повторный enqueue с другим payload для той же операции запрещён.",
+            )
+        }
+        val dto = payloadFactory.fromJson(op.payload)
+            ?: return AppError.Conflict(
+                code = "PAYLOAD_DECODE",
+                message = "Не удалось разобрать сохранённый create payload.",
+            )
+        if (dto.operationId != draft.operationId || dto.id != draft.orderId) {
+            return mismatch("payload.ids")
+        }
+        return null
+    }
+
+    private fun mismatch(field: String): AppError =
+        AppError.Conflict(
+            code = "LOCAL_STATE_CONFLICT",
+            message = "Несоответствие локальных записей create ($field).",
+        )
 
     private suspend fun readOutcome(draft: CreateOrderDraft): OperatorCreateResult {
         val order = localOrderDao.getOrder(draft.orderId)
@@ -171,12 +248,25 @@ class OperatorCreateOrderUseCaseImpl @Inject constructor(
             )
             LocalOrderSyncStatus.PENDING_SYNC,
             LocalOrderSyncStatus.DRAFT,
-            -> OperatorCreateResult.AwaitingSync(
-                orderUuid = order.orderUuid,
-                createOperationId = draft.operationId,
-                previewTotalKopecks = order.previewTotalKopecks,
-                syncStatus = order.syncStatus,
-            )
+            -> {
+                if (op?.status == OutboxStatus.UNKNOWN_RESULT) {
+                    OperatorCreateResult.UnknownResult(
+                        orderUuid = order.orderUuid,
+                        createOperationId = draft.operationId,
+                        previewTotalKopecks = order.previewTotalKopecks,
+                        message = op.lastError ?: "Результат создания заказа неизвестен",
+                    )
+                } else {
+                    OperatorCreateResult.AwaitingSync(
+                        orderUuid = order.orderUuid,
+                        createOperationId = draft.operationId,
+                        previewTotalKopecks = order.previewTotalKopecks,
+                        syncStatus = order.syncStatus,
+                    )
+                }
+            }
         }
     }
+
+    private class EnqueueConflictException(val error: AppError) : Exception(error.toString())
 }

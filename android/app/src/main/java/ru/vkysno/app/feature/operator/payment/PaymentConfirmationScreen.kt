@@ -55,6 +55,10 @@ fun PaymentConfirmationScreen(
                 style = MaterialTheme.typography.bodyMedium,
             )
             when (state.createRecovery) {
+                RecoveryUiKind.AwaitingSync -> Text(
+                    "Заказ сохранён локально и ожидает отправки на сервер.",
+                    color = MaterialTheme.colorScheme.tertiary,
+                )
                 RecoveryUiKind.UnknownOutcome -> Text(
                     "Результат неизвестен: предыдущий запрос мог выполниться на сервере. " +
                         "Доступен только повтор того же payload.",
@@ -89,7 +93,7 @@ fun PaymentConfirmationScreen(
                 )
             }
         } else {
-            if (state.awaitingSync) {
+            if (state.awaitingSync || state.createRecovery == RecoveryUiKind.AwaitingSync) {
                 Text(
                     "Ожидает синхронизации",
                     style = MaterialTheme.typography.titleMedium,
@@ -104,6 +108,19 @@ fun PaymentConfirmationScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(if (state.isCreating) "Синхронизация…" else "Повторить синхронизацию")
+                }
+            }
+            if (state.createRecovery == RecoveryUiKind.UnknownOutcome) {
+                Text(
+                    "Результат создания неизвестен. Повтор использует тот же operation_id и payload.",
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Button(
+                    onClick = viewModel::createOrder,
+                    enabled = !state.isBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (state.isCreating) "Повтор…" else "Повторить создание заказа")
                 }
             }
             state.orderNumber?.let {
@@ -125,11 +142,16 @@ fun PaymentConfirmationScreen(
             }
 
             Text(
-                "Подтверждение оплаты — отдельный запрос. Заказ ещё не считается оплаченным.",
+                "Подтверждение оплаты — отдельный запрос через Outbox. " +
+                    "Заказ ещё не считается оплаченным до ответа сервера.",
                 style = MaterialTheme.typography.bodyMedium,
             )
 
             when (state.paymentRecovery) {
+                RecoveryUiKind.AwaitingSync -> Text(
+                    "Подтверждение оплаты сохранено локально и ожидает синхронизации.",
+                    color = MaterialTheme.colorScheme.tertiary,
+                )
                 RecoveryUiKind.UnknownOutcome -> Text(
                     "Результат оплаты неизвестен. Повтор использует тот же operation_id, " +
                         "paid_at, method и reference.",
@@ -184,6 +206,8 @@ fun PaymentConfirmationScreen(
                 Text(
                     when {
                         state.isConfirmingPayment -> "Подтверждение…"
+                        state.paymentRecovery == RecoveryUiKind.AwaitingSync ->
+                            "Повторить синхронизацию оплаты"
                         state.paymentRecovery == RecoveryUiKind.UnknownOutcome ->
                             "Повторить подтверждение оплаты"
                         state.paymentRecovery == RecoveryUiKind.FinalFailure ->

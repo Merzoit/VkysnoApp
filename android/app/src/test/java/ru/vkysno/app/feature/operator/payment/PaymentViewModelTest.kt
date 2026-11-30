@@ -26,18 +26,20 @@ import ru.vkysno.app.domain.model.ConfirmPaymentDraft
 import ru.vkysno.app.domain.model.CreateOrderDraft
 import ru.vkysno.app.domain.model.MenuProduct
 import ru.vkysno.app.domain.model.OrderSummary
+import ru.vkysno.app.domain.operator.OperatorConfirmPaymentUseCase
+import ru.vkysno.app.domain.operator.OperatorConfirmResult
 import ru.vkysno.app.domain.operator.OperatorCreateOrderUseCase
 import ru.vkysno.app.domain.operator.OperatorCreateResult
-import ru.vkysno.app.domain.repository.OrderRepository
-import ru.vkysno.app.domain.repository.Result
 import ru.vkysno.app.feature.operator.OperatorSession
+import ru.vkysno.app.feature.operator.OperatorSessionRestorer
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PaymentViewModelTest {
 
     private val dispatcher = StandardTestDispatcher()
     private lateinit var createUseCase: OperatorCreateOrderUseCase
-    private lateinit var orders: OrderRepository
+    private lateinit var confirmUseCase: OperatorConfirmPaymentUseCase
+    private lateinit var restorer: OperatorSessionRestorer
     private lateinit var session: OperatorSession
     private lateinit var vm: PaymentViewModel
 
@@ -74,10 +76,11 @@ class PaymentViewModelTest {
     fun setUp() {
         Dispatchers.setMain(dispatcher)
         createUseCase = mockk()
-        orders = mockk()
+        confirmUseCase = mockk()
+        restorer = mockk(relaxed = true)
         session = OperatorSession()
         session.addProduct(product(10000))
-        vm = PaymentViewModel(createUseCase, orders, session)
+        vm = PaymentViewModel(createUseCase, confirmUseCase, session, restorer)
     }
 
     @After
@@ -100,7 +103,7 @@ class PaymentViewModelTest {
         vm.createOrder()
         advanceUntilIdle()
         coVerify(exactly = 1) { createUseCase.execute(any()) }
-        coVerify(exactly = 0) { orders.confirmPayment(any()) }
+        coVerify(exactly = 0) { confirmUseCase.execute(any(), any()) }
         assertTrue(vm.state.value.orderCreated)
         assertNull(vm.state.value.completedOrder)
     }
@@ -111,7 +114,7 @@ class PaymentViewModelTest {
         assertFalse(vm.state.value.canConfirmPayment)
         vm.confirmPayment()
         advanceUntilIdle()
-        coVerify(exactly = 0) { orders.confirmPayment(any()) }
+        coVerify(exactly = 0) { confirmUseCase.execute(any(), any()) }
         assertEquals("Сначала создайте заказ", vm.state.value.errorMessage)
     }
 
@@ -130,11 +133,46 @@ class PaymentViewModelTest {
         vm.createOrder()
         advanceUntilIdle()
         assertTrue(vm.state.value.awaitingSync)
+        assertEquals(RecoveryUiKind.AwaitingSync, vm.state.value.createRecovery)
         assertFalse(vm.state.value.canConfirmPayment)
         vm.confirmPayment()
         advanceUntilIdle()
         assertTrue(vm.state.value.errorMessage!!.contains("синхронизац", ignoreCase = true))
-        coVerify(exactly = 0) { orders.confirmPayment(any()) }
+        coVerify(exactly = 0) { confirmUseCase.execute(any(), any()) }
+    }
+
+    @Test
+    fun `ui distinguishes awaiting sync from unknown result`() = runTest(dispatcher) {
+        subscribeState()
+        coEvery { createUseCase.execute(any()) } answers {
+            val draft = firstArg<CreateOrderDraft>()
+            OperatorCreateResult.AwaitingSync(
+                orderUuid = draft.orderId,
+                createOperationId = draft.operationId,
+                previewTotalKopecks = 10000,
+                syncStatus = LocalOrderSyncStatus.PENDING_SYNC,
+            )
+        }
+        vm.createOrder()
+        advanceUntilIdle()
+        assertEquals(RecoveryUiKind.AwaitingSync, vm.state.value.createRecovery)
+        assertFalse(vm.state.value.unknownCreateResult)
+
+        session.resetForNewOrder()
+        session.addProduct(product(10000))
+        coEvery { createUseCase.execute(any()) } answers {
+            val draft = firstArg<CreateOrderDraft>()
+            OperatorCreateResult.UnknownResult(
+                orderUuid = draft.orderId,
+                createOperationId = draft.operationId,
+                previewTotalKopecks = 10000,
+                message = "timeout",
+            )
+        }
+        vm.createOrder()
+        advanceUntilIdle()
+        assertEquals(RecoveryUiKind.UnknownOutcome, vm.state.value.createRecovery)
+        assertTrue(vm.state.value.unknownCreateResult)
     }
 
     @Test
@@ -144,9 +182,9 @@ class PaymentViewModelTest {
             val draft = firstArg<CreateOrderDraft>()
             OperatorCreateResult.Synced(order(draft.orderId, total = 10000))
         }
-        coEvery { orders.confirmPayment(any()) } answers {
+        coEvery { confirmUseCase.execute(any(), any()) } answers {
             val draft = firstArg<ConfirmPaymentDraft>()
-            Result.Success(order(draft.orderId, total = 10000, payment = "PAID"))
+            OperatorConfirmResult.Confirmed(order(draft.orderId, total = 10000, payment = "PAID"))
         }
 
         vm.createOrder()
@@ -155,14 +193,14 @@ class PaymentViewModelTest {
 
         vm.confirmPayment()
         advanceUntilIdle()
-        coVerify(exactly = 0) { orders.confirmPayment(any()) }
+        coVerify(exactly = 0) { confirmUseCase.execute(any(), any()) }
         assertEquals("Подтвердите, что заказ уже оплачен", vm.state.value.errorMessage)
 
         vm.onConfirmedChange(true)
         advanceUntilIdle()
         vm.confirmPayment()
         advanceUntilIdle()
-        coVerify(exactly = 1) { orders.confirmPayment(any()) }
+        coVerify(exactly = 1) { confirmUseCase.execute(any(), any()) }
         assertNotNull(vm.state.value.completedOrder)
     }
 
@@ -180,7 +218,7 @@ class PaymentViewModelTest {
         assertTrue(afterCreate.totalsMismatch)
         assertEquals(10000L, afterCreate.previewTotalKopecks)
         assertEquals(15000L, afterCreate.serverTotalKopecks)
-        coVerify(exactly = 0) { orders.confirmPayment(any()) }
+        coVerify(exactly = 0) { confirmUseCase.execute(any(), any()) }
     }
 
     @Test
@@ -191,9 +229,9 @@ class PaymentViewModelTest {
             OperatorCreateResult.Synced(order(draft.orderId, total = 10000))
         }
         val paymentBodies = mutableListOf<ConfirmPaymentDraft>()
-        coEvery { orders.confirmPayment(capture(paymentBodies)) } returnsMany listOf(
-            Result.Failure(AppError.Network("down")),
-            Result.Success(order("ord", total = 10000, payment = "PAID")),
+        coEvery { confirmUseCase.execute(capture(paymentBodies), any()) } returnsMany listOf(
+            OperatorConfirmResult.UnknownResult("ord", "pay", "down"),
+            OperatorConfirmResult.Confirmed(order("ord", total = 10000, payment = "PAID")),
         )
 
         vm.createOrder()
@@ -314,7 +352,7 @@ class PaymentViewModelTest {
         assertTrue(vm.state.value.awaitingSync)
         assertNull(vm.state.value.orderNumber)
         assertNotNull(vm.state.value.orderUuid)
-        assertEquals("UNPAID", session.pending.value?.createdOrder?.paymentStatus ?: "UNPAID")
+        assertEquals(RecoveryUiKind.AwaitingSync, vm.state.value.createRecovery)
     }
 
     @Test
@@ -324,9 +362,9 @@ class PaymentViewModelTest {
             OperatorCreateResult.Synced(order(firstArg<CreateOrderDraft>().orderId, total = 10000))
         }
         val payments = mutableListOf<ConfirmPaymentDraft>()
-        coEvery { orders.confirmPayment(capture(payments)) } returnsMany listOf(
-            Result.Failure(AppError.Server(500, "internal")),
-            Result.Success(order("ord", total = 10000, payment = "PAID")),
+        coEvery { confirmUseCase.execute(capture(payments), any()) } returnsMany listOf(
+            OperatorConfirmResult.UnknownResult("ord", "pay", "500"),
+            OperatorConfirmResult.Confirmed(order("ord", total = 10000, payment = "PAID")),
         )
         vm.createOrder()
         advanceUntilIdle()
@@ -365,9 +403,11 @@ class PaymentViewModelTest {
             OperatorCreateResult.Synced(order(firstArg<CreateOrderDraft>().orderId, total = 10000))
         }
         val payments = mutableListOf<ConfirmPaymentDraft>()
-        coEvery { orders.confirmPayment(capture(payments)) } returnsMany listOf(
-            Result.Failure(AppError.Validation("payment_method is required", code = "VALIDATION_ERROR")),
-            Result.Success(order("ord", total = 10000, payment = "PAID")),
+        coEvery { confirmUseCase.execute(capture(payments), any()) } returnsMany listOf(
+            OperatorConfirmResult.Failed(
+                AppError.Validation("payment_method is required", code = "VALIDATION_ERROR"),
+            ),
+            OperatorConfirmResult.Confirmed(order("ord", total = 10000, payment = "PAID")),
         )
         vm.createOrder()
         advanceUntilIdle()

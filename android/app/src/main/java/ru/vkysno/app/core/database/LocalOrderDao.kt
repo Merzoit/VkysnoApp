@@ -6,12 +6,16 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
 
 @Dao
 abstract class LocalOrderDao {
 
     @Query("SELECT * FROM local_order WHERE orderUuid = :orderUuid LIMIT 1")
     abstract suspend fun getOrder(orderUuid: String): LocalOrderEntity?
+
+    @Query("SELECT * FROM local_order WHERE orderUuid = :orderUuid LIMIT 1")
+    abstract fun observeOrder(orderUuid: String): Flow<LocalOrderEntity?>
 
     @Query(
         """
@@ -30,6 +34,29 @@ abstract class LocalOrderDao {
         """,
     )
     abstract suspend fun getOrdersBySyncStatus(status: LocalOrderSyncStatus): List<LocalOrderEntity>
+
+    /**
+     * Unfinished operator checkouts: not yet paid, or create still pending/conflict.
+     */
+    @Query(
+        """
+        SELECT * FROM local_order
+        WHERE paymentStatus != 'PAID'
+           OR syncStatus IN ('PENDING_SYNC', 'CONFLICT', 'DRAFT')
+        ORDER BY updatedAtEpochMs DESC
+        """,
+    )
+    abstract suspend fun getUnfinishedOrders(): List<LocalOrderEntity>
+
+    @Query(
+        """
+        SELECT * FROM local_order
+        WHERE paymentStatus != 'PAID'
+           OR syncStatus IN ('PENDING_SYNC', 'CONFLICT', 'DRAFT')
+        ORDER BY updatedAtEpochMs DESC
+        """,
+    )
+    abstract fun observeUnfinishedOrders(): Flow<List<LocalOrderEntity>>
 
     @Query("SELECT * FROM local_order ORDER BY updatedAtEpochMs DESC")
     abstract suspend fun getAllOrders(): List<LocalOrderEntity>
