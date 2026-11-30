@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import ru.vkysno.app.core.work.HeartbeatCoordinator
 import ru.vkysno.app.domain.model.AppError
 import ru.vkysno.app.domain.model.RegisteredDevice
+import ru.vkysno.app.domain.operator.OperatorAccess
 import ru.vkysno.app.domain.repository.DeviceRepository
 import ru.vkysno.app.domain.repository.Result
 import javax.inject.Inject
@@ -25,6 +26,8 @@ data class DeviceStatusUiState(
     val isRefreshing: Boolean = false,
     val errorMessage: String? = null,
     val authRevoked: Boolean = false,
+    val canOpenOperator: Boolean = false,
+    val operatorDenialMessage: String = "",
 )
 
 @HiltViewModel
@@ -56,6 +59,8 @@ class DeviceStatusViewModel @Inject constructor(
                 refresh.errorMessage
             },
             authRevoked = revoked,
+            canOpenOperator = OperatorAccess.canOpenOperatorUi(device),
+            operatorDenialMessage = OperatorAccess.denialMessage(device),
         )
     }.stateIn(
         scope = viewModelScope,

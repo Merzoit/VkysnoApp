@@ -18,7 +18,7 @@ class SafeHttpLoggingInterceptor @Inject constructor() : Interceptor {
             HttpLoggingInterceptor().apply {
                 level = HttpLoggingInterceptor.Level.BASIC
                 redactHeader(AuthInterceptor.HEADER_DEVICE_TOKEN)
-                redactHeader("Authorization")
+                redactHeader(ru.vkysno.app.core.network.JwtAuthInterceptor.HEADER_AUTHORIZATION)
             }
         } else {
             null

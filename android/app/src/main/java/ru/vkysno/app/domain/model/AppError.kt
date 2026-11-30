@@ -12,6 +12,10 @@ sealed class AppError {
     data object ServerUrlChangeRequiresReset : AppError()
     data class RegistrationClearFailed(val details: String) : AppError()
     data class InsecureServerUrl(val message: String) : AppError()
+    data class Conflict(val code: String, val message: String) : AppError()
+    data class Validation(val message: String) : AppError()
+    data object LoginFailed : AppError()
+    data object OperatorAccessDenied : AppError()
     data class Server(val httpCode: Int, val message: String) : AppError()
     data class Unknown(val message: String) : AppError()
 
@@ -30,6 +34,10 @@ sealed class AppError {
         is RegistrationClearFailed ->
             "Сброс регистрации выполнен не полностью. Повторите попытку. ($details)"
         is InsecureServerUrl -> message
+        is Conflict -> message.ifBlank { "Конфликт данных ($code)" }
+        is Validation -> message
+        LoginFailed -> "Неверный логин или пароль"
+        OperatorAccessDenied -> "Недостаточно прав для операторских операций"
         is Server -> message
         is Unknown -> message
     }

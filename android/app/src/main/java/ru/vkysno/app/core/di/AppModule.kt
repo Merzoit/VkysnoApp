@@ -17,13 +17,20 @@ import ru.vkysno.app.core.database.RegisteredDeviceDao
 import ru.vkysno.app.core.database.VkysnoDatabase
 import ru.vkysno.app.core.network.AuthInterceptor
 import ru.vkysno.app.core.network.DynamicBaseUrlInterceptor
+import ru.vkysno.app.core.network.JwtAuthInterceptor
 import ru.vkysno.app.core.network.SafeHttpLoggingInterceptor
 import ru.vkysno.app.core.network.ServerUrlPolicyInterceptor
 import ru.vkysno.app.core.work.AndroidHeartbeatCoordinator
 import ru.vkysno.app.core.work.HeartbeatCoordinator
 import ru.vkysno.app.data.remote.VkysnoApi
+import ru.vkysno.app.data.repository.AuthRepositoryImpl
 import ru.vkysno.app.data.repository.DeviceRepositoryImpl
+import ru.vkysno.app.data.repository.MenuRepositoryImpl
+import ru.vkysno.app.data.repository.OrderRepositoryImpl
+import ru.vkysno.app.domain.repository.AuthRepository
 import ru.vkysno.app.domain.repository.DeviceRepository
+import ru.vkysno.app.domain.repository.MenuRepository
+import ru.vkysno.app.domain.repository.OrderRepository
 import java.util.concurrent.TimeUnit
 import javax.inject.Singleton
 
@@ -44,6 +51,7 @@ object NetworkModule {
         dynamicBaseUrlInterceptor: DynamicBaseUrlInterceptor,
         serverUrlPolicyInterceptor: ServerUrlPolicyInterceptor,
         authInterceptor: AuthInterceptor,
+        jwtAuthInterceptor: JwtAuthInterceptor,
         loggingInterceptor: SafeHttpLoggingInterceptor,
     ): OkHttpClient =
         OkHttpClient.Builder()
@@ -57,6 +65,7 @@ object NetworkModule {
             .addInterceptor(dynamicBaseUrlInterceptor)
             .addInterceptor(serverUrlPolicyInterceptor)
             .addInterceptor(authInterceptor)
+            .addInterceptor(jwtAuthInterceptor)
             .addInterceptor(loggingInterceptor)
             .build()
 
@@ -103,4 +112,16 @@ abstract class RepositoryModule {
     @Binds
     @Singleton
     abstract fun bindHeartbeatCoordinator(impl: AndroidHeartbeatCoordinator): HeartbeatCoordinator
+
+    @Binds
+    @Singleton
+    abstract fun bindMenuRepository(impl: MenuRepositoryImpl): MenuRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindOrderRepository(impl: OrderRepositoryImpl): OrderRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindAuthRepository(impl: AuthRepositoryImpl): AuthRepository
 }

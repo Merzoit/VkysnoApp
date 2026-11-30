@@ -21,6 +21,7 @@ import ru.vkysno.app.core.database.RegisteredDeviceDao
 import ru.vkysno.app.core.database.RegisteredDeviceEntity
 import ru.vkysno.app.core.datastore.AppPreferences
 import ru.vkysno.app.core.security.SecureDeviceTokenStore
+import ru.vkysno.app.core.security.SecureUserTokenStore
 import ru.vkysno.app.data.remote.NetworkErrorMapper
 import ru.vkysno.app.data.remote.VkysnoApi
 import ru.vkysno.app.data.remote.dto.DeviceDto
@@ -35,6 +36,7 @@ class DeviceRepositoryPairingTest {
     private val api = mockk<VkysnoApi>()
     private val preferences = mockk<AppPreferences>(relaxed = true)
     private val tokenStore = mockk<SecureDeviceTokenStore>(relaxed = true)
+    private val userTokenStore = mockk<SecureUserTokenStore>(relaxed = true)
     private val dao = mockk<RegisteredDeviceDao>(relaxed = true)
     private val errorMapper = NetworkErrorMapper(
         Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build(),
@@ -44,6 +46,7 @@ class DeviceRepositoryPairingTest {
         api = api,
         preferences = preferences,
         tokenStore = tokenStore,
+        userTokenStore = userTokenStore,
         deviceDao = dao,
         errorMapper = errorMapper,
     )
@@ -193,6 +196,7 @@ class DeviceRepositoryPairingTest {
         assertTrue(result is Result.Failure)
         assertTrue((result as Result.Failure).error is AppError.RegistrationClearFailed)
         coVerify(exactly = 1) { tokenStore.clear() }
+        coVerify(exactly = 1) { userTokenStore.clear() }
         coVerify(exactly = 1) { preferences.clearRegistrationData() }
     }
 

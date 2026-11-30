@@ -4,11 +4,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -21,6 +23,11 @@ import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import ru.vkysno.app.feature.device.DeviceStatusScreen
+import ru.vkysno.app.feature.operator.cart.CartScreen
+import ru.vkysno.app.feature.operator.login.OperatorLoginScreen
+import ru.vkysno.app.feature.operator.menu.MenuScreen
+import ru.vkysno.app.feature.operator.payment.PaymentConfirmationScreen
+import ru.vkysno.app.feature.operator.result.OrderResultScreen
 import ru.vkysno.app.feature.pairing.PairingScreen
 import ru.vkysno.app.feature.settings.SettingsScreen
 import ru.vkysno.app.feature.setup.BootDestination
@@ -88,9 +95,7 @@ fun VkysnoNavHost(
                         }
                     }
                 }
-                else -> {
-                    // Navigating away after reconciliation.
-                }
+                else -> Unit
             }
         }
         composable(Routes.SERVER_SETUP) {
@@ -119,6 +124,12 @@ fun VkysnoNavHost(
                 onOpenSettings = {
                     navController.navigate(Routes.SETTINGS)
                 },
+                onOpenOperator = {
+                    navController.navigate(Routes.OPERATOR_LOGIN)
+                },
+                onOperatorDenied = {
+                    navController.navigate(Routes.OPERATOR_DENIED)
+                },
             )
         }
         composable(Routes.SETTINGS) {
@@ -127,6 +138,72 @@ fun VkysnoNavHost(
                 onRegistrationCleared = {
                     navController.navigate(Routes.SERVER_SETUP) {
                         popUpTo(0) { inclusive = true }
+                    }
+                },
+            )
+        }
+        composable(Routes.OPERATOR_DENIED) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    "Операторский интерфейс недоступен",
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                Text(
+                    "Кухонные устройства (HOT/COLD/GRILL) не могут создавать заказы. " +
+                        "Нужно устройство с ролью OPERATOR, выданной сервером при pairing.",
+                )
+                TextButton(onClick = { navController.popBackStack() }) {
+                    Text("Назад")
+                }
+            }
+        }
+        composable(Routes.OPERATOR_LOGIN) {
+            OperatorLoginScreen(
+                onLoggedIn = {
+                    navController.navigate(Routes.OPERATOR_MENU) {
+                        popUpTo(Routes.OPERATOR_LOGIN) { inclusive = true }
+                    }
+                },
+                onBack = { navController.popBackStack() },
+            )
+        }
+        composable(Routes.OPERATOR_MENU) {
+            MenuScreen(
+                onOpenCart = { navController.navigate(Routes.OPERATOR_CART) },
+                onBack = {
+                    navController.navigate(Routes.DEVICE_STATUS) {
+                        popUpTo(Routes.DEVICE_STATUS) { inclusive = false }
+                        launchSingleTop = true
+                    }
+                },
+            )
+        }
+        composable(Routes.OPERATOR_CART) {
+            CartScreen(
+                onContinue = { navController.navigate(Routes.OPERATOR_PAYMENT) },
+                onBack = { navController.popBackStack() },
+            )
+        }
+        composable(Routes.OPERATOR_PAYMENT) {
+            PaymentConfirmationScreen(
+                onCompleted = {
+                    navController.navigate(Routes.OPERATOR_RESULT) {
+                        popUpTo(Routes.OPERATOR_MENU)
+                    }
+                },
+                onBack = { navController.popBackStack() },
+            )
+        }
+        composable(Routes.OPERATOR_RESULT) {
+            OrderResultScreen(
+                onBackToMenu = {
+                    navController.navigate(Routes.OPERATOR_MENU) {
+                        popUpTo(Routes.OPERATOR_MENU) { inclusive = true }
                     }
                 },
             )

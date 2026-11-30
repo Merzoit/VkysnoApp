@@ -11,6 +11,7 @@ import ru.vkysno.app.core.database.RegisteredDeviceEntity
 import ru.vkysno.app.core.datastore.AppPreferences
 import ru.vkysno.app.core.network.ServerUrlValidator
 import ru.vkysno.app.core.security.SecureDeviceTokenStore
+import ru.vkysno.app.core.security.SecureUserTokenStore
 import ru.vkysno.app.core.security.TokenDecryptionException
 import ru.vkysno.app.data.remote.NetworkErrorMapper
 import ru.vkysno.app.data.remote.VkysnoApi
@@ -31,6 +32,7 @@ class DeviceRepositoryImpl @Inject constructor(
     private val api: VkysnoApi,
     private val preferences: AppPreferences,
     private val tokenStore: SecureDeviceTokenStore,
+    private val userTokenStore: SecureUserTokenStore,
     private val deviceDao: RegisteredDeviceDao,
     private val errorMapper: NetworkErrorMapper,
 ) : DeviceRepository {
@@ -184,6 +186,14 @@ class DeviceRepositoryImpl @Inject constructor(
             throw e
         } catch (e: Exception) {
             failures += "token: ${e.javaClass.simpleName}"
+        }
+
+        try {
+            userTokenStore.clear()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failures += "userToken: ${e.javaClass.simpleName}"
         }
 
         try {

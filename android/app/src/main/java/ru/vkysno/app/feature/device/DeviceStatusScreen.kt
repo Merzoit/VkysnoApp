@@ -22,6 +22,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 @Composable
 fun DeviceStatusScreen(
     onOpenSettings: () -> Unit,
+    onOpenOperator: () -> Unit,
+    onOperatorDenied: () -> Unit,
     viewModel: DeviceStatusViewModel = hiltViewModel(),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -72,6 +74,23 @@ fun DeviceStatusScreen(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text("Проверить соединение")
+        }
+
+        Button(
+            onClick = {
+                if (state.canOpenOperator) onOpenOperator() else onOperatorDenied()
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Операторский интерфейс")
+        }
+
+        if (!state.canOpenOperator) {
+            Text(
+                text = state.operatorDenialMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+            )
         }
 
         OutlinedButton(

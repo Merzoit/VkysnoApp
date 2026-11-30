@@ -56,8 +56,12 @@ class AuthInterceptor @Inject constructor(
             val normalized = path.trimEnd('/')
             return normalized == "/api/health" ||
                 normalized == "/api/v1/devices/pair" ||
+                normalized == "/api/v1/auth/login" ||
+                normalized == "/api/v1/auth/refresh" ||
                 normalized.endsWith("/api/health") ||
-                normalized.endsWith("/api/v1/devices/pair")
+                normalized.endsWith("/api/v1/devices/pair") ||
+                normalized.endsWith("/api/v1/auth/login") ||
+                normalized.endsWith("/api/v1/auth/refresh")
         }
     }
 }

@@ -58,6 +58,28 @@ class AppPreferences @Inject constructor(
         }
         .map { it[PreferencesKeys.DEVICE_AUTH_REVOKED] == true }
 
+    val encryptedUserAccessToken: Flow<EncryptedPayload?> = dataStore.data
+        .catch { e ->
+            if (e is IOException) emit(emptyPreferences()) else throw e
+        }
+        .map { prefs ->
+            val ct = prefs[PreferencesKeys.USER_ACCESS_TOKEN_CIPHERTEXT]
+            val iv = prefs[PreferencesKeys.USER_ACCESS_TOKEN_IV]
+            if (ct != null && iv != null) EncryptedPayload(ct, iv) else null
+        }
+
+    val userRole: Flow<String?> = dataStore.data
+        .catch { e ->
+            if (e is IOException) emit(emptyPreferences()) else throw e
+        }
+        .map { it[PreferencesKeys.USER_ROLE] }
+
+    val userUsername: Flow<String?> = dataStore.data
+        .catch { e ->
+            if (e is IOException) emit(emptyPreferences()) else throw e
+        }
+        .map { it[PreferencesKeys.USER_USERNAME] }
+
     suspend fun setServerBaseUrl(url: String) {
         dataStore.edit { it[PreferencesKeys.SERVER_BASE_URL] = url }
     }
@@ -109,6 +131,36 @@ class AppPreferences @Inject constructor(
         }
     }
 
+    suspend fun saveEncryptedUserAccessToken(payload: EncryptedPayload) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.USER_ACCESS_TOKEN_CIPHERTEXT] = payload.ciphertextBase64
+            prefs[PreferencesKeys.USER_ACCESS_TOKEN_IV] = payload.ivBase64
+        }
+    }
+
+    suspend fun clearEncryptedUserAccessToken() {
+        dataStore.edit { prefs ->
+            prefs.remove(PreferencesKeys.USER_ACCESS_TOKEN_CIPHERTEXT)
+            prefs.remove(PreferencesKeys.USER_ACCESS_TOKEN_IV)
+        }
+    }
+
+    suspend fun setUserSession(role: String, username: String) {
+        dataStore.edit { prefs ->
+            prefs[PreferencesKeys.USER_ROLE] = role
+            prefs[PreferencesKeys.USER_USERNAME] = username
+        }
+    }
+
+    suspend fun clearUserSession() {
+        dataStore.edit { prefs ->
+            prefs.remove(PreferencesKeys.USER_ACCESS_TOKEN_CIPHERTEXT)
+            prefs.remove(PreferencesKeys.USER_ACCESS_TOKEN_IV)
+            prefs.remove(PreferencesKeys.USER_ROLE)
+            prefs.remove(PreferencesKeys.USER_USERNAME)
+        }
+    }
+
     suspend fun clearRegistrationData() {
         dataStore.edit { prefs ->
             prefs.remove(PreferencesKeys.DEVICE_TOKEN_CIPHERTEXT)
@@ -116,6 +168,10 @@ class AppPreferences @Inject constructor(
             prefs.remove(PreferencesKeys.DEVICE_UUID)
             prefs.remove(PreferencesKeys.LAST_HEALTH_CHECK_AT)
             prefs.remove(PreferencesKeys.DEVICE_AUTH_REVOKED)
+            prefs.remove(PreferencesKeys.USER_ACCESS_TOKEN_CIPHERTEXT)
+            prefs.remove(PreferencesKeys.USER_ACCESS_TOKEN_IV)
+            prefs.remove(PreferencesKeys.USER_ROLE)
+            prefs.remove(PreferencesKeys.USER_USERNAME)
             // Server URL is kept so reconnect is easier after re-pairing.
         }
     }
