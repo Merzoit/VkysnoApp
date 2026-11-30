@@ -70,12 +70,12 @@ DRAFT (local)
 2. **Auth** — User JWT OPERATOR + active Device Token.  
 3. **Validate items** — products exist; quantity > 0.  
 4. **Bonus gate** — если `bonus_to_spend > 0`: только при уже выполненном/вложенном server redeem; иначе reject. Offline redeem невозможен.  
-5. **Price check** — сравнить client_snapshot с каталогом и menu_version (см. конфликты).  
-6. **PricingService** — итоги, pricing_snapshot.  
-7. **Persist** orders/items со snapshots (name, price, discount, station, menu_version); `source=INTERNAL_OPERATOR`; `client_created_at`.  
-8. **Events** ORDER_CREATED (+ server_events по station).  
-9. **Number** — серверный порядковый номер.  
-10. Commit → WS notify.
+5. **Price check** — сравнить client_snapshot с каталогом и menu_version (см. конфликты). Client prices never used for totals.  
+6. **PricingService** — итоги из `Product.price` (kopecks), pricing_snapshot.  
+7. **Persist** orders/items со snapshots (name, price, discount, station, menu_version); `source=INTERNAL_OPERATOR`; `client_created_at`; `create_request_hash`.  
+8. **Events** ORDER_CREATED (+ server_events по station — позже).  
+9. **Number** — PostgreSQL sequence `orders_order_number_seq` (не MAX+1).  
+10. Commit → WS notify (позже).
 
 `payment_status` при create: по умолчанию `UNPAID` (или UNKNOWN), **не** PAID от client flag.
 

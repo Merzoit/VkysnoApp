@@ -12,7 +12,7 @@
 
 ### Формат
 
-JSON; UUID; деньги — decimal-строки; даты — ISO-8601 UTC.
+JSON; UUID; деньги — целые копейки (`int`); даты — ISO-8601 UTC.
 
 ### Два независимых механизма auth
 
@@ -200,20 +200,22 @@ Offline redeem → клиент **не** ставит заказ с бонуса
 
 ---
 
-## 7. Orders (внутренние, MVP)
+## 7. Orders (внутренние, foundation)
+
+**Auth:** User JWT (`OPERATOR`|`ADMIN`) **и** активный Device Token на всех endpoints ниже.  
+`KITCHEN` → 403.
 
 | Method | Path | Описание |
 |--------|------|----------|
-| GET | `/orders/` | Список / фильтры |
+| GET | `/orders/` | Список (новые сверху) |
 | POST | `/orders/` | Создание INTERNAL_OPERATOR |
 | GET | `/orders/{id}/` | Детали + items + events |
-| POST | `/orders/{id}/cancel/` | Отмена |
-| POST | `/orders/{id}/items/` | ITEM_ADDED |
-| POST | `/orders/{id}/items/{item_id}/cancel/` | ITEM_CANCELLED |
-| POST | `/orders/{id}/complete/` | COMPLETED + accrual |
+| POST | `/orders/{id}/cancel/` | Отмена (не refund) |
 | POST | `/orders/{id}/confirm-payment/` | Ручное подтверждение оплаты |
 
-`source` выставляет сервер: `INTERNAL_OPERATOR`. Клиент не подменяет источник.
+Позже: `items/` add/cancel, `complete/` + accrual, kitchen endpoints.
+
+`source` выставляет сервер: `INTERNAL_OPERATOR`. Клиент не задаёт source / payment_status / actor / audit fields.
 
 ### 7.1. Create
 
@@ -224,36 +226,37 @@ Offline redeem → клиент **не** ставит заказ с бонуса
   "customer_id": null,
   "comment": "",
   "client_created_at": "2026-11-30T12:00:00Z",
-  "menu_version": 42,
-  "bonus_to_spend": "0.00",
+  "menu_version": 3,
+  "bonus_to_spend": 0,
   "promotion_ids": [],
   "items": [
     {
       "id": "item-uuid",
       "product_id": "uuid",
-      "quantity": 1,
+      "quantity": 2,
       "comment": "",
       "client_snapshot": {
-        "product_name": "Суп",
-        "unit_price": "10.00",
-        "discount": "0.00",
+        "product_name": "Борщ",
+        "unit_price": 35000,
+        "discount": 0,
         "kitchen_station_code": "HOT",
-        "menu_version": 42
+        "menu_version": 3
       }
     }
   ]
 }
 ```
 
+Деньги — **копейки (int)**. Client snapshot сравнивается с каталогом; суммы считает только сервер (`PricingService` из `Product.price`).
+
 Сервер:
 
-1. Idempotency по `operation_id` / `id`.  
-2. Не принимает `bonus_to_spend > 0`, если списание не подтверждено серверным redeem в той же бизнес-операции (см. ORDER_PROCESSING).  
-3. Применяет PricingService; сверяет клиентский снимок с каталогом (политика конфликтов цен — SYNC / ORDER_PROCESSING).  
-4. **Не** молча переписывает уже принятый снимок заказа при позднем изменении меню.  
-5. Пишет events и возвращает DTO.
-
-Создание заказа **не** делает заказ PAID само по себе.
+1. Строгая идемпотентность: unique `id` + `create_operation_id` + hash нормализованного payload. Identical replay → существующий заказ; другой payload → `409 IDEMPOTENCY_CONFLICT`.  
+2. `bonus_to_spend > 0` → `400 BONUS_REDEEM_REQUIRED` (loyalty ещё не на этом этапе).  
+3. Snapshot mismatch (name/price/discount/station) → `409 PRICE_CONFLICT`.  
+4. Устаревшая `menu_version` → `409 MENU_VERSION_STALE`.  
+5. `Order.number` — PostgreSQL sequence (`orders_order_number_seq`), не `MAX+1`.  
+6. Persist immutable item snapshots + `ORDER_CREATED`; `payment_status=UNPAID`.
 
 ### 7.2. Confirm payment (OPERATOR)
 
@@ -268,16 +271,19 @@ Offline redeem → клиент **не** ставит заказ с бонуса
 
 Сервер:
 
-- Проверяет User JWT (OPERATOR/ADMIN) и активное устройство.  
-- Игнорирует «голый» client boolean как доказательство.  
-- Пишет `payment_status=PAID`, `payment_confirmation_source=OPERATOR_MANUAL`, `payment_confirmed_by`, method/reference/paid_at.  
-- `PAYMENT_CONFIRMED` event + audit_logs.
+- JWT OPERATOR/ADMIN + active device.  
+- Unique `payment_operation_id`; replay того же op без дублей event/audit.  
+- Уже `PAID` с другим op → без повторных side effects.  
+- Атомарно: `payment_status=PAID`, audit fields, `AuditLog`, `PAYMENT_CONFIRMED`.
 
-`TRUSTED_EXTERNAL` — только после MVP.
+### 7.3. Cancel
 
-### 7.3. Order DTO (эскиз)
+`cooking_status=CANCELLED`, items cancelled, event `ORDER_CANCELLED`.  
+**Не** меняет `payment_status` (cancel ≠ refund).
 
-Включает `source`, cooking/payment status, суммы, items со snapshots, payment audit fields, events.
+### 7.4. Order DTO
+
+`source`, cooking/payment status, суммы (копейки), items со snapshots, payment audit fields, events.
 
 ---
 

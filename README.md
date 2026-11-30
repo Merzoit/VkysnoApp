@@ -13,8 +13,8 @@
 
 ## Текущий статус
 
-**Этап 2 (menu foundation):** категории и блюда, привязка к KitchenStation, Django Admin, read-only menu API.  
-Ранее: этап 0–1 + hardening (auth, devices/pairing, health).
+**Orders foundation:** внутренние заказы (`INTERNAL_OPERATOR`), server-authoritative pricing, confirm-payment + audit, cancel.  
+Ранее: menu foundation, этап 0–1 + hardening (auth, devices/pairing, health).
 
 Спецификация: `PROJECT_SPEC.md` **v2.2**
 
@@ -58,9 +58,13 @@ API (`web`) слушает `0.0.0.0:8000` — доступен планшета�
 | `GET /api/v1/menu/categories/` | Активные категории |
 | `GET /api/v1/menu/products/` | Доступные блюда (`?category=`) |
 | `GET /api/v1/menu/stations/` | Кухонные направления |
-| `/admin/` | Django admin (в т.ч. меню) |
+| `GET/POST /api/v1/orders/` | Список / создание заказа (OPERATOR+device) |
+| `GET /api/v1/orders/{id}/` | Детали заказа |
+| `POST /api/v1/orders/{id}/cancel/` | Отмена (не refund) |
+| `POST /api/v1/orders/{id}/confirm-payment/` | Подтверждение оплаты |
+| `/admin/` | Django admin (меню, заказы, audit) |
 
-Цены блюд в API — **целые копейки** (например `35000` = 350.00 ₽).
+Цены и суммы заказов в API — **целые копейки** (например `35000` = 350.00 ₽).
 
 ## MVP
 
@@ -97,7 +101,7 @@ VkysnoApp/
 │   │   ├── devices/
 │   │   ├── kitchen/     # станции HOT/COLD/GRILL
 │   │   ├── menu/        # каркас
-│   │   ├── orders/      # каркас
+│   │   ├── orders/      # Orders foundation
 │   │   ├── payments/    # каркас
 │   │   ├── loyalty/     # каркас
 │   │   └── sync/        # каркас

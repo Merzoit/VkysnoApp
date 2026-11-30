@@ -33,7 +33,7 @@
 | Правило | Реализация |
 |---------|------------|
 | PK | UUID |
-| Деньги | Decimal(12,2), без float |
+| Деньги | integer kopecks (`PositiveIntegerField`), без float/Decimal |
 | Время | UTC |
 | Soft-delete | нет физического удаления исторических сущностей |
 | Версии меню | `version` + `updated_at` |
@@ -185,16 +185,18 @@ server_events, system_settings, audit_logs, loyalty_settings
 | Поле | Тип | Описание |
 |------|-----|----------|
 | id | UUID PK | клиентский UUID; идемпотентность |
-| number | BigInteger | серверный номер |
+| number | BigInteger unique | `nextval(orders_order_number_seq)` |
 | source | CharField | MVP: `INTERNAL_OPERATOR` |
+| create_operation_id | UUID unique | идемпотентность create |
+| create_request_hash | CharField(64) | hash нормализованного create payload |
 | created_at | datetime | серверное время accept (canonical) |
 | client_created_at | datetime null | время локального создания на планшете |
 | created_by_device | FK null | |
 | created_by_user | FK null | |
-| customer | FK null | |
-| payment_status | CharField | PAID / UNPAID / … |
-| cooking_status | CharField | NEW … COMPLETED / CANCELLED |
-| subtotal / discount_total / bonus_spent / total | Decimal | |
+| customer | FK null | (позже) |
+| payment_status | CharField | PAID / UNPAID |
+| cooking_status | CharField | NEW / CANCELLED (+ позже READY/COMPLETED) |
+| subtotal / discount_total / bonus_spent / total | int (kopecks) | |
 | comment | TextField blank | |
 | menu_version_snapshot | int | версия меню на момент локального создания |
 | pricing_snapshot | JSONField | акции/правила |
@@ -203,8 +205,9 @@ server_events, system_settings, audit_logs, loyalty_settings
 | **paid_at** | datetime null | |
 | **payment_confirmed_by** | FK users null | |
 | **payment_confirmation_source** | CharField | MVP: `OPERATOR_MANUAL` (пусто пока не подтверждено) |
+| payment_operation_id | UUID unique null | идемпотентность confirm-payment |
 
-Идемпотентность: `orders.id` + `sync_operations.id`.
+Идемпотентность create: `orders.id` + `create_operation_id` + `create_request_hash`.
 
 **Нет в MVP:** `external_id`, FK на таблицу источников, import mapping.
 
@@ -214,12 +217,12 @@ server_events, system_settings, audit_logs, loyalty_settings
 |------|-----|----------|
 | id | UUID PK | |
 | order | FK | |
-| product | FK | справочная связь |
+| product | FK null SET_NULL | справочная связь |
 | product_name_snapshot | CharField | |
-| unit_price_snapshot | Decimal | |
-| discount_snapshot | Decimal | |
-| kitchen_station_snapshot_code | CharField | |
-| kitchen_station | FK | маршрутизация |
+| unit_price_snapshot | int (kopecks) | |
+| discount_snapshot | int (kopecks) | |
+| kitchen_station_snapshot_code | CharField | независимо от FK |
+| kitchen_station | FK null SET_NULL | маршрутизация |
 | menu_version_snapshot | int | |
 | quantity | int/Decimal | |
 | status | CharField | NEW…CANCELLED |

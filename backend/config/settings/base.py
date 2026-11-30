@@ -146,9 +146,12 @@ THROTTLE_DEVICE_PAIR = env("THROTTLE_DEVICE_PAIR", "30/hour")
 THROTTLE_DEVICE_PAIR_BURST = env("THROTTLE_DEVICE_PAIR_BURST", "5/min")
 
 REST_FRAMEWORK = {
+    # DeviceTokenAuthentication must run before JWT: it returns None (no user)
+    # after attaching request.device. If JWT runs first and succeeds, later
+    # authenticators are skipped and dual JWT+device checks break.
     "DEFAULT_AUTHENTICATION_CLASSES": (
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
         "apps.devices.authentication.DeviceTokenAuthentication",
+        "rest_framework_simplejwt.authentication.JWTAuthentication",
     ),
     "DEFAULT_PERMISSION_CLASSES": (
         "rest_framework.permissions.IsAuthenticated",
