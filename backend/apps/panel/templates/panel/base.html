@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ title|default:"Вход" }} · Vkysno</title>
+    <style>{% include "panel/style.css" %}</style>
+</head>
+<body>
+{% if pending_sections %}
+<div class="shell">
+    <aside class="sidebar">
+        <a class="brand" href="{% url 'panel:dashboard' %}"><span class="mark">V</span> Vkysno</a>
+        <nav aria-label="Разделы панели">
+            <a href="{% url 'panel:dashboard' %}" aria-current="page">Главная</a>
+            {% for section in pending_sections %}
+            <span class="pending" aria-disabled="true">{{ section }} <small>В разработке</small></span>
+            {% endfor %}
+        </nav>
+        <div class="account">
+            <span>{{ request.user.get_username }}</span>
+            <form method="post" action="{% url 'panel:logout' %}">{% csrf_token %}<button class="quiet">Выйти</button></form>
+        </div>
+    </aside>
+    <main>
+        <header class="top"><h1>{{ title }}</h1>{% block actions %}{% endblock %}</header>
+        {% for message in messages %}<p role="status" class="notice">{{ message }}</p>{% endfor %}
+        {% block content %}{% endblock %}
+    </main>
+</div>
+{% else %}
+    {% block public %}{% endblock %}
+{% endif %}
+</body>
+</html>

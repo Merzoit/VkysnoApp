@@ -57,6 +57,7 @@ INSTALLED_APPS = [
     "apps.payments",
     "apps.loyalty",
     "apps.sync",
+    "apps.panel",
 ]
 
 MIDDLEWARE = [

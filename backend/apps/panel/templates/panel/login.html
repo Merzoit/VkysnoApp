@@ -1,0 +1,15 @@
+{% extends "panel/base.html" %}
+{% block public %}
+<div class="login">
+    <main class="card form">
+        <span class="brand"><span class="mark">V</span> Vkysno</span>
+        <h1>Вход в панель</h1>
+        <form method="post">
+            {% csrf_token %}
+            {{ form.as_p }}
+            <input type="hidden" name="next" value="{{ next }}" hidden>
+            <button type="submit">Войти</button>
+        </form>
+    </main>
+</div>
+{% endblock %}

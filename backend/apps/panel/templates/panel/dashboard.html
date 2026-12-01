@@ -1,0 +1,51 @@
+{% extends "panel/base.html" %}
+{% block actions %}<a class="button secondary" href="{% url 'panel:dashboard' %}">Обновить</a>{% endblock %}
+{% block content %}
+<div class="grid">
+    {% for component in components %}
+    <article class="card">
+        <h2>{{ component.name }}</h2>
+        {% if component.ok %}<span class="pill ok">Работает</span>
+        {% else %}<span class="pill bad">Недоступен</span>{% endif %}
+        {% if component.name == "Django" and health.uptime_minutes != None %}
+        <p class="muted">Процесс панели работает {{ health.uptime_minutes }} мин</p>
+        {% elif component.name != "Django" and component.latency_ms != None %}
+        <span class="muted">Ответ за {{ component.latency_ms }} мс</span>
+        {% endif %}
+    </article>
+    {% endfor %}
+</div>
+<p class="muted">Последняя проверка {{ health.django.checked_at|date:"d.m.Y H:i:s T" }}</p>
+<section class="card">
+    <h2>Устройства</h2>
+    {% if devices %}
+    <dl class="grid">
+        <div><dt class="muted">Зарегистрировано</dt><dd class="metric">{{ devices.total }}</dd></div>
+        <div><dt class="muted">На связи</dt><dd class="metric">{{ devices.online }}</dd></div>
+        <div><dt class="muted">Ни разу не выходили на связь</dt><dd class="metric">{{ devices.never_seen }}</dd></div>
+    </dl>
+    <p class="muted">На связи считаются активные устройства с действующей регистрацией, от которых сервер получал сигнал за последние {{ online_minutes }} минут.</p>
+    {% else %}
+        <p>Состояние устройств недоступно.</p>
+    {% endif %}
+</section>
+<section class="card">
+    <h2>Последние события</h2>
+    {% if events is None %}
+    <p class="muted">Журнал событий недоступен.</p>
+    {% elif not events %}
+    <p class="muted">В журнале пока нет записей.</p>
+    {% else %}
+    <div class="scroll" tabindex="0" role="region" aria-label="Последние события">
+        <table>
+            <thead><tr><th>Время</th><th>Действие</th><th>Тип объекта</th></tr></thead>
+            <tbody>
+                {% for event in events %}
+                <tr><td>{{ event.created_at|date:"d.m.Y H:i:s T" }}</td><td>{{ event.action }}</td><td>{{ event.entity_type }}</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+</section>
+{% endblock %}
