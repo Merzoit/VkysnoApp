@@ -7,6 +7,9 @@ from uuid import UUID
 from django.db import IntegrityError, transaction
 from django.utils.dateparse import parse_datetime
 
+from apps.customers.errors import CustomerError
+from apps.customers.identity import audit_order_link, get_locked_customer, local_identity, require_active
+from apps.customers.models import RequestStatus
 from apps.kitchen.models import KitchenTask
 from apps.menu.models import MenuCategory, Product
 from apps.orders.exceptions import (
@@ -89,6 +92,7 @@ class OrderProcessingService:
 
         try:
             with transaction.atomic():
+                customer, match = self._resolve_customer(command.raw_payload, device)
                 products = self._load_products(command.items)
                 self._validate_snapshots(command, products)
                 priced = self.pricing.calculate(
@@ -101,6 +105,8 @@ class OrderProcessingService:
                     create_operation_id=command.operation_id,
                     create_request_hash=request_hash,
                     client_created_at=command.client_created_at,
+                    customer=customer,
+                    customer_match=match,
                     created_by_device=device,
                     created_by_user=user,
                     payment_status=PaymentStatus.UNPAID,
@@ -114,6 +120,8 @@ class OrderProcessingService:
                     pricing_snapshot=priced.pricing_snapshot,
                 )
                 order.save()
+                if customer is not None:
+                    audit_order_link(order, actor=user, device=device)
 
                 created_tasks: list[KitchenTask] = []
                 for item, line in zip(command.items, priced.lines, strict=True):
@@ -184,6 +192,26 @@ class OrderProcessingService:
             if existing is None:
                 raise
             return self._resolve_idempotent(existing, request_hash)
+
+    def _resolve_customer(self, payload, device):
+        customer_id = payload.get("customer_id")
+        match = None
+        local_id = payload.get("customer_local_id")
+        if local_id is not None:
+            customer_id, match = local_identity(local_id, device)
+            if match is not None and match.status == RequestStatus.PENDING:
+                # The sale is retained while its offline customer identity awaits proof.
+                return None, match
+            if not customer_id or (match is not None and match.status != RequestStatus.RESOLVED):
+                raise ValidationDomainError("Offline customer is not synchronized")
+        if customer_id is None:
+            return None, None
+        try:
+            customer = get_locked_customer(customer_id)
+            require_active(customer)
+        except CustomerError:
+            raise ValidationDomainError("Customer is not available for orders") from None
+        return customer, match
 
     def cancel(self, order_id: UUID, *, user, device) -> Order:
         with transaction.atomic():

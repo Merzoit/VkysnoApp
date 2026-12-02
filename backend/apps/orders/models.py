@@ -54,6 +54,8 @@ class Order(models.Model):
     create_request_hash = models.CharField(max_length=64)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     client_created_at = models.DateTimeField(null=True, blank=True)
+    customer = models.ForeignKey("customers.Customer", null=True, on_delete=models.PROTECT, related_name="orders")
+    customer_match = models.ForeignKey("customers.CustomerMatchRequest", null=True, on_delete=models.PROTECT)
     created_by_device = models.ForeignKey(
         "devices.Device",
         on_delete=models.SET_NULL,

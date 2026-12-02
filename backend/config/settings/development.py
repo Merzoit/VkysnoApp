@@ -6,6 +6,7 @@ DEBUG = env_bool("DJANGO_DEBUG", True)  # noqa: F405
 
 if not CORS_ALLOWED_ORIGINS:  # noqa: F405
     CORS_ALLOW_ALL_ORIGINS = True
+    CORS_URLS_REGEX = r"^/(?!api/v1/(?:panel/)?customers(?:/|$)).*"
 
 STORAGES = {
     "default": {

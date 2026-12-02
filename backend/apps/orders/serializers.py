@@ -25,6 +25,7 @@ class CreateOrderSerializer(serializers.Serializer):
     operation_id = serializers.UUIDField()
     id = serializers.UUIDField()
     customer_id = serializers.UUIDField(required=False, allow_null=True, default=None)
+    customer_local_id = serializers.UUIDField(required=False, allow_null=True)
     comment = serializers.CharField(required=False, allow_blank=True, default="")
     client_created_at = serializers.DateTimeField(required=False, allow_null=True, default=None)
     menu_version = serializers.IntegerField(min_value=0)
@@ -35,6 +36,11 @@ class CreateOrderSerializer(serializers.Serializer):
         default=list,
     )
     items = CreateOrderItemSerializer(many=True, allow_empty=False)
+
+    def validate(self, data):
+        if data.get("customer_id") and data.get("customer_local_id"):
+            raise serializers.ValidationError("Specify either customer_id or customer_local_id.")
+        return data
 
 
 class ConfirmPaymentSerializer(serializers.Serializer):
@@ -73,6 +79,12 @@ class OrderEventSerializer(serializers.ModelSerializer):
 class OrderSerializer(serializers.ModelSerializer):
     items = OrderItemSerializer(many=True, read_only=True)
     events = OrderEventSerializer(many=True, read_only=True)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.customer_id:
+            data["customer_id"] = str(instance.customer_id)
+        return data
 
     class Meta:
         model = Order

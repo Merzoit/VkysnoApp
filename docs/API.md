@@ -185,14 +185,16 @@ CRUD для OPERATOR. Kitchen → 403. Изменения не ретроакт�
 
 ## 6. Customers & Loyalty
 
+Регистрация, поиск POS, клиентские сессии, QR и офлайн-синхронизация описаны
+в [API клиентского ядра](CUSTOMERS.md).
+
+Запланированные маршруты лояльности:
+
 | Method | Path | Примечание |
 |--------|------|------------|
-| GET/POST `/customers/` | | |
-| GET `/customers/{id}/` | | |
-| POST `/customers/scan/` | `{ "qr_token" }` | |
-| GET `/customers/{id}/loyalty/` | | |
-| POST `/customers/{id}/loyalty/redeem/` | | **только online**; серверная транзакция |
-| POST `/customers/{id}/loyalty/adjust/` | | ADMIN/OPERATOR + reason |
+| GET | `/customers/{id}/loyalty/` | Баланс |
+| POST | `/customers/{id}/loyalty/redeem/` | Только online, серверная транзакция |
+| POST | `/customers/{id}/loyalty/adjust/` | ADMIN/OPERATOR с указанием причины |
 
 Accrual — следствие `ORDER_COMPLETED` на сервере, не отдельная «кнопка начислить» в обход сервиса.
 

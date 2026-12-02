@@ -6,6 +6,13 @@ DEBUG = False
 PASSWORD_HASHERS = [
     "django.contrib.auth.hashers.MD5PasswordHasher",
 ]
+CACHES = {
+    **CACHES,  # noqa: F405
+    "customer_throttling": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "customer-throttle-tests",
+    },
+}
 
 # Prefer dedicated test DB name when provided
 DATABASES["default"]["NAME"] = env("POSTGRES_TEST_DB", env("POSTGRES_DB", "vkysno"))  # noqa: F405
