@@ -11,6 +11,17 @@ from apps.kitchen.models import KitchenStation
 User = get_user_model()
 
 
+@pytest.fixture(autouse=True)
+def isolate_pairing_limits(settings):
+    settings.CACHES = {
+        **settings.CACHES,
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": str(uuid.uuid4()),
+        },
+    }
+
+
 @pytest.fixture
 def admin_client(db):
     user = User.objects.create_user(

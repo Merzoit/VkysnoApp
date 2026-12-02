@@ -30,6 +30,7 @@ def env_list(key: str, default: str = "") -> list[str]:
 
 
 SECRET_KEY = env("DJANGO_SECRET_KEY", "unsafe-dev-secret-change-me")
+CUSTOMER_QR_ENCRYPTION_KEY = env("CUSTOMER_QR_ENCRYPTION_KEY", "")
 DEBUG = env_bool("DJANGO_DEBUG", False)
 ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
 

@@ -1,8 +1,12 @@
 """Pytest settings — PostgreSQL + Redis from env, Channels via Redis."""
 
+import base64
+import secrets
+
 from .base import *  # noqa: F403
 
 DEBUG = False
+CUSTOMER_QR_ENCRYPTION_KEY = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode()
 PASSWORD_HASHERS = [
     "django.contrib.auth.hashers.MD5PasswordHasher",
 ]

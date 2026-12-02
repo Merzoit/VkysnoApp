@@ -65,6 +65,7 @@ class CustomerQRToken(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     customer = models.ForeignKey(Customer, on_delete=models.PROTECT, related_name="qr_tokens")
     token_hash = models.CharField(max_length=64, unique=True)
+    encrypted_token = models.BinaryField(null=True, editable=False)
     status = models.CharField(max_length=8, choices=QRStatus.choices, default=QRStatus.ACTIVE)
     created_at = models.DateTimeField(auto_now_add=True)
     revoked_at = models.DateTimeField(null=True)
@@ -150,4 +151,5 @@ class CustomerOperation(models.Model):
     device = models.ForeignKey("devices.Device", null=True, on_delete=models.SET_NULL)
     customer = models.ForeignKey(Customer, null=True, on_delete=models.PROTECT)
     match = models.ForeignKey(CustomerMatchRequest, null=True, on_delete=models.PROTECT)
+    issued_qr = models.ForeignKey(CustomerQRToken, null=True, on_delete=models.PROTECT)
     created_at = models.DateTimeField(auto_now_add=True)

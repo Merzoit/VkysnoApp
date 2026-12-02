@@ -44,6 +44,10 @@ class RegisterInput(StrictSerializer):
         return data
 
 
+class POSRegisterInput(RegisterInput):
+    operation_id = serializers.UUIDField(required=False)
+
+
 class ProfileInput(StrictSerializer):
     first_name = serializers.CharField(max_length=128, required=False)
     last_name = serializers.CharField(max_length=128, required=False, allow_blank=True)

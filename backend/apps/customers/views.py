@@ -12,7 +12,7 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 
 from apps.accounts.models import RoleCode
 from apps.devices.models import DeviceType
-from apps.orders.models import Order, PaymentStatus
+from apps.orders.models import CookingStatus, Order, PaymentStatus
 from apps.orders.permissions import IsOperatorWithDevice
 
 from .authentication import CustomerAuthentication, QR_REAUTH_AGE, lock_session, refresh_session
@@ -23,12 +23,13 @@ from .identity import (
 )
 from .lifecycle import cancel_deletion, clear_block, request_deletion, review_deletion, set_block
 from .models import (
-    Customer, CustomerDeletionRequest, CustomerMatchRequest, CustomerQRToken, CustomerSource,
+    Customer, CustomerDeletionRequest, CustomerMatchRequest, CustomerOperation, CustomerQRToken, CustomerSource,
     CustomerStatus, QRStatus, RequestStatus,
 )
+from .qr_storage import decrypt_qr
 from .serializers import (
     BlockInput, CustomerProfile, CustomerSummary, DeletionReviewInput, LookupInput,
-    MarketingInput, ProfileInput, QRInput, RefreshInput, RegisterInput, SyncInput,
+    MarketingInput, POSRegisterInput, ProfileInput, QRInput, RefreshInput, SyncInput,
 )
 from .throttling import CustomerNetworkThrottle, CustomerPOSThrottle
 
@@ -105,12 +106,24 @@ class RegisterView(POSCustomerEndpoint):
 
     @transaction.atomic
     def post(self, request):
-        data = validated(RegisterInput, request.data)
+        data = validated(POSRegisterInput, request.data)
         if data["registration_source"] != CustomerSource.POS:
             raise CustomerError("SMS_VERIFICATION_REQUIRED", "Confirm phone ownership to continue.", 409)
         if not CustomerPOSPermission().has_permission(request, self):
             self.permission_denied(request, message=CustomerPOSPermission.message)
-        customer, match, raw = register_customer(data, actor=request.user, device=request.device)
+        operation_id = data.pop("operation_id", None)
+        if operation_id is None:
+            customer, match, raw = register_customer(data, actor=request.user, device=request.device)
+        else:
+            customer, match = sync_customer(
+                operation_id, "POS_REGISTER", data, actor=request.user, device=request.device,
+            )
+            raw = None
+            if customer is not None and customer.status == CustomerStatus.ACTIVE and not data.get("qr_token"):
+                original_id = CustomerOperation.objects.values_list("issued_qr_id", flat=True).get(pk=operation_id)
+                original = customer.qr_tokens.filter(pk=original_id).first()
+                if original is not None and original.status == QRStatus.ACTIVE:
+                    raw = decrypt_qr(original)
         return _sync_response(
             customer, match, created=True, qr_token=raw if not data.get("qr_token") else None,
             observed_qr=data.get("qr_token"),
@@ -151,29 +164,68 @@ class QRVerifyView(POSCustomerEndpoint):
         return Response(_verify_qr(data["qr_token"]))
 
 
+def _lookup_filters(request):
+    data = request.query_params.copy()
+    if "X-Customer-QR" in request.headers and "qr_token" not in data:
+        data["qr_token"] = request.headers["X-Customer-QR"]
+    return validated(LookupInput, data)
+
+
+def _phone_customer(phone):
+    rows = Customer.objects.filter(phone=phone).order_by("-phone_verified", "pk")
+    candidates = list(rows.values_list("pk", "phone_verified")[:2])
+    if candidates:
+        pk, verified = candidates[0]
+        if not verified and len(candidates) > 1:
+            raise CustomerError("CUSTOMER_MATCH_REQUIRED", "Use the customer QR to identify this account.")
+        customer = get_locked_customer(pk)
+        if customer.phone == phone:
+            return customer
+    raise CustomerError("NOT_FOUND", "Customer not found.", 404)
+
+
 class LookupView(POSCustomerEndpoint):
     @transaction.atomic
     def get(self, request):
-        data = request.query_params.copy()
-        if "X-Customer-QR" in request.headers and "qr_token" not in data:
-            data["qr_token"] = request.headers["X-Customer-QR"]
-        filters = validated(LookupInput, data)
+        filters = _lookup_filters(request)
         if "qr_token" in filters:
             result = _verify_qr(filters["qr_token"])
             if result["valid"]:
                 return Response(result["customer"])
-        else:
-            phone = filters["phone"]
-            rows = Customer.objects.filter(phone=phone).order_by("-phone_verified", "pk")
-            candidates = list(rows.values_list("pk", "phone_verified")[:2])
-            if candidates:
-                pk, verified = candidates[0]
-                if not verified and len(candidates) > 1:
-                    raise CustomerError("CUSTOMER_MATCH_REQUIRED", "Use the customer QR to identify this account.")
-                customer = get_locked_customer(pk)
-                if customer.phone == phone and customer.status == CustomerStatus.ACTIVE:
-                    return Response(CustomerSummary(customer).data)
-        raise CustomerError("NOT_FOUND", "Customer not found.", 404)
+            if result["customer_status"] not in (None, CustomerStatus.ACTIVE):
+                return Response({"status": result["customer_status"]})
+            raise CustomerError("NOT_FOUND", "Customer not found.", 404)
+        customer = _phone_customer(filters["phone"])
+        if customer.status == CustomerStatus.ACTIVE:
+            return Response(CustomerSummary(customer).data)
+        return Response({"status": customer.status})
+
+
+def _display_qr(customer):
+    require_active(customer)
+    token = customer.qr_tokens.filter(status=QRStatus.ACTIVE).first()
+    if token is None:
+        raise CustomerError("NOT_FOUND", "Active QR not found.", 404)
+    return Response({"qr_token": decrypt_qr(token)})
+
+
+class OwnQRView(PrivateCustomerEndpoint):
+    @transaction.atomic
+    def get(self, request):
+        customer, _ = lock_session(request)
+        return _display_qr(customer)
+
+
+class POSQRView(POSCustomerEndpoint):
+    @transaction.atomic
+    def get(self, request):
+        filters = _lookup_filters(request)
+        if "phone" in filters:
+            return _display_qr(_phone_customer(filters["phone"]))
+        result = _verify_qr(filters["qr_token"])
+        if result["valid"]:
+            return _display_qr(get_locked_customer(result["customer"]["id"]))
+        raise CustomerError("NOT_FOUND", "Active QR not found.", 404)
 
 
 class ProfileView(PrivateCustomerEndpoint):
@@ -292,8 +344,10 @@ class MyOrdersView(PrivateCustomerEndpoint):
     def get(self, request):
         customer, _ = lock_session(request)
         require_active(customer)
-        orders = Order.objects.filter(customer=customer)
-        totals = orders.filter(payment_status=PaymentStatus.PAID).aggregate(
+        orders = Order.objects.filter(customer=customer, payment_status=PaymentStatus.PAID).exclude(
+            cooking_status=CookingStatus.CANCELLED,
+        )
+        totals = orders.aggregate(
             count=Count("pk"), total=Sum("total", default=0),
             first_order_at=Min("created_at"), last_order_at=Max("created_at"),
         )

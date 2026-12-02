@@ -11,6 +11,7 @@ from .models import (
     ConsentKind, Customer, CustomerConsent, CustomerMatchRequest, CustomerOperation,
     CustomerQRToken, CustomerSource, CustomerStatus, QRStatus, RequestStatus,
 )
+from .qr_storage import encrypt_qr
 from .validation import normalize_phone, validate_birth_date, validate_qr
 
 
@@ -130,7 +131,10 @@ def register_customer(data, *, actor=None, device=None, verified_phone=False):
     if "marketing_consent" in data:
         set_marketing(customer, data["marketing_consent"], data["consent_source"],
                       at=consent_at, actor=actor, device=device)
-    CustomerQRToken.objects.create(customer=customer, token_hash=token_hash, created_by=actor)
+    CustomerQRToken.objects.create(
+        customer=customer, token_hash=token_hash, created_by=actor,
+        encrypted_token=encrypt_qr(raw_qr, customer.pk, token_hash),
+    )
     audit(customer, "QR_REGISTERED", actor=actor, device=device)
     return customer, None, raw_qr
 
@@ -163,7 +167,7 @@ def revoke_sessions(customer):
 
 def revoke_qr(customer, reason, *, actor=None):
     updated = customer.qr_tokens.filter(status=QRStatus.ACTIVE).update(
-        status=QRStatus.REVOKED, revoked_at=timezone.now(), revoked_reason=reason,
+        status=QRStatus.REVOKED, revoked_at=timezone.now(), revoked_reason=reason, encrypted_token=None,
     )
     if updated:
         audit(customer, "QR_REVOKED", actor=actor, payload={"reason": reason})
@@ -173,8 +177,11 @@ def rotate_qr(customer, *, actor=None):
     require_active(customer)
     raw_qr = secrets.token_urlsafe(32)
     token_hash = _reserve_qr(raw_qr)
+    encrypted = encrypt_qr(raw_qr, customer.pk, token_hash)
     revoke_qr(customer, "ROTATED", actor=actor)
-    CustomerQRToken.objects.create(customer=customer, token_hash=token_hash, created_by=actor)
+    CustomerQRToken.objects.create(
+        customer=customer, token_hash=token_hash, created_by=actor, encrypted_token=encrypted,
+    )
     audit(customer, "QR_ROTATED", actor=actor)
     return raw_qr
 
@@ -268,8 +275,17 @@ def sync_customer(operation_id, operation_type, data, *, actor, device):
                 previous.customer = customer
                 previous.save(update_fields=["customer"])
             return customer, match
-        return get_locked_customer(previous.customer_id), None
-    if operation_type == "REGISTER":
+        customer = get_locked_customer(previous.customer_id)
+        if operation_type == "REGISTER" and data.get("qr_token") and customer.status == CustomerStatus.ACTIVE:
+            token = customer.qr_tokens.filter(
+                token_hash=request_data["qr_token"], status=QRStatus.ACTIVE, encrypted_token__isnull=True,
+            ).first()
+            if token is not None:
+                token.encrypted_token = encrypt_qr(data["qr_token"], customer.pk, token.token_hash)
+                token.save(update_fields=["encrypted_token"])
+                audit(customer, "QR_STORAGE_RESTORED", actor=actor, device=device)
+        return customer, None
+    if operation_type in ("REGISTER", "POS_REGISTER"):
         customer, match, _ = register_customer(data, actor=actor, device=device)
     else:
         customer_id, match = (data.get("customer_id"), None)
@@ -282,5 +298,9 @@ def sync_customer(operation_id, operation_type, data, *, actor, device):
             change_profile(customer, data, actor=actor, device=device)
     CustomerOperation.objects.create(
         pk=operation_id, request_hash=request_hash, device=device, customer=customer, match=match,
+        issued_qr=(
+            customer.qr_tokens.get(status=QRStatus.ACTIVE)
+            if operation_type == "POS_REGISTER" and customer is not None else None
+        ),
     )
     return customer, match

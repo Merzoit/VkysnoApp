@@ -6,7 +6,6 @@ from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from django.core.cache import caches
 from django.db import IntegrityError, connections, transaction
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -17,7 +16,7 @@ from apps.core.models import AuditLog
 from apps.devices.models import Device, DeviceType, hash_secret
 from apps.kitchen.models import KitchenStation, KitchenTask
 from apps.menu.models import MenuCategory, Product
-from apps.orders.models import Order, OrderItem
+from apps.orders.models import CookingStatus, Order, OrderItem, PaymentStatus
 
 from .authentication import confirm_session_for_qr, open_verified_session
 from .errors import CustomerError
@@ -36,8 +35,14 @@ PHONE = "+79991234567"
 
 
 @pytest.fixture(autouse=True)
-def clear_throttles():
-    caches["customer_throttling"].clear()
+def isolated_throttles(settings):
+    settings.CACHES = {
+        **settings.CACHES,
+        "customer_throttling": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": str(uuid4()),
+        },
+    }
 
 
 def registration(**fields):
@@ -132,6 +137,52 @@ def test_pos_registration_and_lookup(operator):
     assert "no-store" in response["Cache-Control"]
 
 
+def test_pos_online_registration_replays_same_operation(operator, admin):
+    client = operator[0]
+    data = registration(operation_id=str(uuid4()))
+    first = client.post(ROOT + "register/", data, format="json")
+    replay = client.post(ROOT + "register/", data, format="json")
+    assert first.status_code == replay.status_code == 201
+    assert first.data == replay.data
+    assert Customer.objects.count() == CustomerQRToken.objects.count() == CustomerOperation.objects.count() == 1
+    assert CustomerConsent.objects.count() == 1
+    conflict = client.post(ROOT + "register/", {**data, "first_name": "Other"}, format="json")
+    assert conflict.status_code == 409 and conflict.data["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+    assert admin.post(ADMIN + f"{first.data['id']}/qr/rotate/").status_code == 200
+    after_rotation = client.post(ROOT + "register/", data, format="json")
+    assert after_rotation.data["id"] == first.data["id"] and "qr_token" not in after_rotation.data
+
+
+def test_qr_display_requires_access_and_detects_ciphertext_tampering(operator, admin, settings):
+    customer, _, raw = verified_account()
+    _, _, other_raw = verified_account("+79991234568")
+    own = customer_client(open_verified_session(customer.pk, PHONE))
+    path = ROOT + "me/qr/"
+    for _ in range(2):
+        response = own.get(path)
+        assert response.data == {"qr_token": raw}
+        assert "no-store" in response["Cache-Control"] and other_raw not in response.content.decode()
+    assert operator[0].get(path).status_code == 401
+    assert APIClient().get(path).status_code == 401
+    assert operator[0].get(ROOT + "qr/display/", {"phone": PHONE}).data == {"qr_token": raw}
+    assert APIClient().get(ROOT + "qr/display/", {"phone": PHONE}).status_code in (401, 403)
+    token = CustomerQRToken.objects.get(customer=customer)
+    ciphertext = bytes(token.encrypted_token)
+    assert raw.encode() not in ciphertext and token.token_hash not in response.content.decode()
+    CustomerQRToken.objects.filter(pk=token.pk).update(encrypted_token=ciphertext[:-1] + bytes([ciphertext[-1] ^ 1]))
+    error = own.get(path)
+    assert error.status_code == 503 and error.data["error"]["code"] == "QR_STORAGE_UNAVAILABLE"
+    assert raw not in error.content.decode() and token.token_hash not in error.content.decode()
+    settings.CUSTOMER_QR_ENCRYPTION_KEY = "invalid"
+    assert admin.post(ADMIN + f"{customer.pk}/qr/rotate/").status_code == 503
+    token.refresh_from_db()
+    assert token.status == QRStatus.ACTIVE and customer.qr_tokens.count() == 1
+    settings.CUSTOMER_QR_ENCRYPTION_KEY = ""
+    failed = operator[0].post(ROOT + "register/", registration(phone="+79991234570"), format="json")
+    assert failed.status_code == 503 and Customer.objects.count() == 2
+    assert raw not in str(list(AuditLog.objects.values("payload")))
+
+
 @pytest.mark.parametrize("changes", [
     {"phone": "letters"}, {"birth_date": "2035-02-01"}, {"birth_date": "2023-02-29"},
     {"birth_date": None}, {"first_name": ""}, {"consent_version": ""},
@@ -193,6 +244,7 @@ def test_profile_refresh_and_qr_rotation_require_own_session(operator):
     confirm_session_for_qr(customer.pk, session.pk, PHONE)
     result = own.post(ROOT + "me/qr/rotate/")
     assert result.status_code == 200 and result.data["qr_token"] != old_qr
+    assert own.get(ROOT + "me/qr/").data == {"qr_token": result.data["qr_token"]}
     assert own.post(ROOT + "me/qr/rotate/").status_code == 403
     status = operator[0].post(ROOT + "qr/verify/", {"qr_token": old_qr}, format="json").data
     assert status == {"exists": True, "valid": False, "customer_status": "ACTIVE"}
@@ -226,6 +278,12 @@ def test_offline_sync_is_idempotent_and_preserves_original_qr(operator, admin):
     assert CustomerConsent.objects.count() == 2
     assert CustomerConsent.objects.get(kind=ConsentKind.PERSONAL_DATA).accepted_at.isoformat() == "2025-01-02T12:15:00+00:00"
     assert client.post(ROOT + "qr/verify/", {"qr_token": qr}, format="json").data["valid"]
+    token = CustomerQRToken.objects.get()
+    CustomerQRToken.objects.filter(pk=token.pk).update(encrypted_token=None)
+    assert client.get(ROOT + "qr/display/", {"phone": PHONE}).status_code == 409
+    assert client.post(ROOT + "sync/", operation, format="json").status_code == 200
+    assert client.get(ROOT + "qr/display/", {"phone": PHONE}).data == {"qr_token": qr}
+    assert AuditLog.objects.filter(action="CUSTOMER_QR_STORAGE_RESTORED").count() == 1
     update = {
         "operation_id": str(uuid4()), "type": "UPDATE", "payload": {"local_id": local_id, "first_name": "Offline"},
     }
@@ -238,6 +296,7 @@ def test_offline_sync_is_idempotent_and_preserves_original_qr(operator, admin):
     assert admin.post(ADMIN + f"{one.data['id']}/qr/rotate/").status_code == 200
     replay = client.post(ROOT + "sync/", operation, format="json").data
     assert replay["qr_status"] == QRStatus.REVOKED and not replay["qr_valid"]
+    assert client.post(ROOT + "qr/verify/", {"qr_token": qr}, format="json").data["valid"] is False
 
 
 def test_match_preserves_offline_order_and_links_only_after_phone_proof(operator, product):
@@ -293,20 +352,64 @@ def test_blocking_revokes_session_qr_and_order_access(operator, admin, product):
     assert admin.post(ADMIN + f"{customer.pk}/unblock/").data["status"] == CustomerStatus.ACTIVE
 
 
+def test_phone_lookup_reports_blocked_status_without_profile(operator, admin):
+    pos = operator[0]
+    customer, _, qr = verified_account()
+    assert pos.get(ROOT + "lookup/", {"phone": PHONE}).data["id"] == str(customer.pk)
+    assert pos.get(ROOT + "lookup/", {"phone": "+79999999998"}).status_code == 404
+    assert admin.post(ADMIN + f"{customer.pk}/block/", {"reason": "Account review"}, format="json").status_code == 200
+    verified = pos.post(ROOT + "qr/verify/", {"qr_token": qr}, format="json").data
+    assert verified == {"exists": True, "valid": False, "customer_status": "BLOCKED"}
+    for query in ({"phone": PHONE}, {"qr_token": qr}):
+        response = pos.get(ROOT + "lookup/", query)
+        assert response.status_code == 200 and response.data == {"status": verified["customer_status"]}
+    assert pos.get(ROOT + "qr/display/", {"phone": PHONE}).status_code == 403
+
+
+def test_purchase_history_and_aggregates_share_paid_non_cancelled_orders():
+    customer, _, _ = verified_account()
+    own = customer_client(open_verified_session(customer.pk, PHONE))
+    now = timezone.now()
+    for number, (payment, cooking, total) in enumerate((
+        (PaymentStatus.PAID, CookingStatus.CANCELLED, 900),
+        (PaymentStatus.PAID, CookingStatus.READY, 100),
+        (PaymentStatus.PAID, CookingStatus.NEW, 200),
+        (PaymentStatus.UNPAID, CookingStatus.READY, 800),
+    )):
+        order = Order.objects.create(
+            id=uuid4(), number=number, customer=customer, create_operation_id=uuid4(), menu_version_snapshot=1,
+            subtotal=total, total=total, payment_status=payment, cooking_status=cooking,
+        )
+        Order.objects.filter(pk=order.pk).update(created_at=now + timedelta(minutes=number))
+    data = own.get(ROOT + "me/orders/").data
+    assert [row["number"] for row in data["results"]] == [2, 1]
+    assert data["count"] == data["purchases"]["count"] == 2
+    assert data["purchases"]["total"] == 300
+    assert data["purchases"]["first_order_at"] == now + timedelta(minutes=1)
+    assert data["purchases"]["last_order_at"] == now + timedelta(minutes=2)
+    assert Order.objects.filter(customer=customer).count() == 4
+
+
 def test_deletion_and_purchases_preserve_orders(operator, admin, product):
     pos = operator[0]
     customer, _, qr = verified_account()
     credentials = open_verified_session(customer.pk, PHONE)
     own = customer_client(credentials)
-    for paid in (True, False):
+    paid_order_id = None
+    for paid, cancelled in ((True, False), (False, False), (True, True)):
         response = pos.post("/api/v1/orders/", make_order(product, customer_id=str(customer.pk)), format="json")
         assert response.status_code == 201, response.content
         if paid:
             order_id = response.data["id"]
             path = f"/api/v1/orders/{order_id}/confirm-payment/"
             assert pos.post(path, {"operation_id": str(uuid4()), "payment_method": "CASH"}, format="json").status_code == 200
+            if cancelled:
+                assert pos.post(f"/api/v1/orders/{order_id}/cancel/").status_code == 200
+            else:
+                paid_order_id = order_id
     orders = own.get(ROOT + "me/orders/").data
-    assert orders["count"] == 2
+    assert orders["count"] == 1
+    assert [row["id"] for row in orders["results"]] == [paid_order_id]
     assert orders["purchases"]["count"] == 1 and orders["purchases"]["total"] == 35000
     assert orders["purchases"]["first_order_at"] == orders["purchases"]["last_order_at"]
     for action in ("cancel", "reject", "approve"):
@@ -322,7 +425,7 @@ def test_deletion_and_purchases_preserve_orders(operator, admin, product):
     customer.refresh_from_db()
     assert customer.status == CustomerStatus.DELETED
     assert not customer.first_name and not customer.phone and customer.birth_date is None
-    assert Order.objects.filter(customer=customer).count() == 2
+    assert Order.objects.filter(customer=customer).count() == 3
     assert set(OrderItem.objects.values_list("unit_price_snapshot", flat=True)) == {35000}
     assert own.get(ROOT + "me/").status_code == 401
     assert pos.post(ROOT + "qr/verify/", {"qr_token": qr}, format="json").data["customer_status"] == "DELETED"
