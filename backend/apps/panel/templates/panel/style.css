@@ -62,6 +62,9 @@ tbody tr:last-child td { border-bottom: 0; }
 .menu-tabs a:hover { background: #dce9df; color: var(--ink); }
 .menu-tabs a[aria-current] { background: var(--green); color: white; }
 .nowrap { white-space: nowrap; }
+.busy { background: #faedce; color: #72500d; }
+.order-comment { white-space: pre-wrap; overflow-wrap: anywhere; }
+.event-code { overflow-wrap: anywhere; }
 .identifier { display: block; overflow-wrap: anywhere; }
 .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr)); gap: 16px; }
 .facts dt { color: var(--muted); font-size: .85rem; }

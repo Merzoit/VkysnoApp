@@ -1,7 +1,7 @@
 from django.contrib.auth.views import LogoutView
 from django.urls import path
 
-from . import management_views, menu_views, views
+from . import management_views, menu_views, order_views, views
 from .access import panel_admin_required
 
 app_name = "panel"
@@ -26,4 +26,6 @@ urlpatterns = [
     path("menu/products/", menu_views.products, name="menu_products"),
     path("menu/products/new/", menu_views.product_form, name="menu_product_create"),
     path("menu/products/<uuid:pk>/edit/", menu_views.product_form, name="menu_product_edit"),
+    path("orders/", order_views.orders, name="orders"),
+    path("orders/<uuid:pk>/", order_views.order_detail, name="order"),
 ]

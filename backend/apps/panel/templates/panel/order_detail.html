@@ -1,0 +1,102 @@
+{% extends "panel/base.html" %}
+{% load panel_orders %}
+{% block actions %}<a class="button secondary" href="{% url 'panel:orders' %}">К списку заказов</a>{% endblock %}
+{% block content %}
+<section class="card">
+    <h2>Сведения о заказе</h2>
+    <div class="actions">
+        {% include "panel/order_status.html" with status=order.cooking_status %}
+        {% include "panel/order_status.html" with status=order.payment_status %}
+    </div>
+    <dl class="facts">
+        <div><dt>UUID</dt><dd class="identifier">{{ order.pk }}</dd></div>
+        <div><dt>Создан на сервере</dt><dd>{{ order.created_at|date:"d.m.Y H:i:s T" }}</dd></div>
+        {% if order.client_created_at %}<div><dt>Создан на планшете</dt><dd>{{ order.client_created_at|date:"d.m.Y H:i:s T" }}</dd></div>{% endif %}
+        <div><dt>Обновлён</dt><dd>{{ order.updated_at|date:"d.m.Y H:i:s T" }}</dd></div>
+        <div><dt>Сотрудник</dt><dd>{{ order.created_by_user.username|default:"—" }}</dd></div>
+        <div><dt>Устройство</dt><dd>{{ order.created_by_device.name|default:"—" }}</dd></div>
+        <div><dt>Источник</dt><dd>{{ order.source }}</dd></div>
+        <div><dt>Версия меню в заказе</dt><dd>{{ order.menu_version_snapshot }}</dd></div>
+        <div><dt>Сумма позиций</dt><dd>{{ order.subtotal|rubles }}</dd></div>
+        {% if order.discount_total %}<div><dt>Скидка</dt><dd>{{ order.discount_total|rubles }}</dd></div>{% endif %}
+        {% if order.bonus_spent %}<div><dt>Списано бонусов</dt><dd>{{ order.bonus_spent }}</dd></div>{% endif %}
+        <div><dt>Итого</dt><dd><strong>{{ order.total|rubles }}</strong></dd></div>
+    </dl>
+    {% if order.comment %}<p class="order-comment">{{ order.comment }}</p>{% endif %}
+</section>
+<section class="card">
+    <h2>Позиции</h2>
+    <div class="scroll" tabindex="0" role="region" aria-label="Позиции заказа">
+        <table>
+            <thead><tr><th>Блюдо</th><th>Количество</th><th>Цена за единицу</th><th>Стоимость</th><th>Статус позиции</th><th>Станции</th></tr></thead>
+            <tbody>
+            {% for item in items %}
+            <tr>
+                <td>{{ item.product_name_snapshot }}{% if item.comment %}<small class="muted identifier">{{ item.comment }}</small>{% endif %}</td>
+                <td>{{ item.quantity }}</td><td class="nowrap">{{ item.unit_price_snapshot|rubles }}</td>
+                <td class="nowrap">{{ item.line_total|rubles }}</td>
+                <td>{% include "panel/order_status.html" with status=item.status %}</td>
+                <td>{% for code in item.station_codes %}<span class="pill">{{ code }}</span> {% empty %}—{% endfor %}</td>
+            </tr>
+            {% empty %}<tr><td colspan="6">Позиции отсутствуют.</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+<section class="card">
+    <h2>Оплата</h2>
+    {% include "panel/order_status.html" with status=order.payment_status %}
+    {% if is_paid %}
+    <dl class="facts">
+        <div><dt>Способ</dt><dd>{{ order.payment_method|default:"—" }}</dd></div>
+        <div><dt>Сумма подтверждённой оплаты</dt><dd>{{ order.total|rubles }}</dd></div>
+        <div><dt>Время оплаты</dt><dd>{{ order.paid_at|date:"d.m.Y H:i:s T"|default:"—" }}</dd></div>
+        <div><dt>Подтверждение на сервере</dt><dd>{{ payment_recorded_at|date:"d.m.Y H:i:s T"|default:"—" }}</dd></div>
+        <div><dt>Подтвердил</dt><dd>{{ order.payment_confirmed_by.username|default:"—" }}</dd></div>
+        <div><dt>Источник подтверждения</dt><dd>{{ order.payment_confirmation_source|default:"—" }}</dd></div>
+        <div><dt>UUID операции</dt><dd class="identifier">{{ order.payment_operation_id|default:"—" }}</dd></div>
+    </dl>
+    {% endif %}
+</section>
+<section class="card">
+    <h2>Кухонные задачи</h2>
+    <div class="scroll" tabindex="0" role="region" aria-label="Кухонные задачи">
+        <table>
+            <thead><tr><th>Позиция</th><th>Станция</th><th>Статус задачи</th><th>Создана</th><th>Обновлена</th></tr></thead>
+            <tbody>
+            {% for name, task in tasks %}
+            <tr>
+                <td>{{ name }}</td><td>{{ task.kitchen_station_snapshot_code }}</td>
+                <td>{% include "panel/order_status.html" with status=task.status %}</td>
+                <td>{{ task.created_at|date:"d.m.Y H:i:s T" }}</td><td>{{ task.updated_at|date:"d.m.Y H:i:s T" }}</td>
+            </tr>
+            {% empty %}<tr><td colspan="5">Для этого заказа кухонные задачи отсутствуют.</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+<section class="card">
+    <h2>История</h2>
+    <div class="scroll" tabindex="0" role="region" aria-label="История заказа">
+        <table>
+            <thead><tr><th>Время</th><th>Источник</th><th>Тип</th><th>Описание</th><th>Сотрудник</th><th>Устройство</th></tr></thead>
+            <tbody>
+            {% for event in history %}
+            <tr>
+                <td>{{ event.created_at|date:"d.m.Y H:i:s T" }}</td><td>{{ event.source }}</td>
+                <td class="event-code">{{ event.code }}</td>
+                <td>{{ event.description }}
+                    {% if event.details.item %}<br>{{ event.details.item }}{% endif %}
+                    {% if event.details.station %} · {{ event.details.station }}{% endif %}
+                    {% if event.details.from_status and event.details.to_status %}
+                        <br>{{ event.details.from_status|order_status }} → {{ event.details.to_status|order_status }}
+                    {% endif %}
+                </td>
+                <td>{{ event.user.username|default:"—" }}</td><td>{{ event.device.name|default:"—" }}</td>
+            </tr>
+            {% empty %}<tr><td colspan="6">Событий по этому заказу нет.</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endblock %}

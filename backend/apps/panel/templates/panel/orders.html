@@ -1,0 +1,26 @@
+{% extends "panel/base.html" %}
+{% load panel_orders %}
+{% block content %}
+{% include "panel/filters.html" %}
+<section class="card">
+    <div class="scroll" tabindex="0" role="region" aria-label="Заказы">
+        <table>
+            <thead><tr><th>Заказ</th><th>Создан</th><th>Позиций</th><th>Итого</th><th>Статус</th><th>Оплата</th><th>Сотрудник</th><th>Устройство</th></tr></thead>
+            <tbody>
+            {% for order in page %}
+            <tr>
+                <td><a href="{% url 'panel:order' order.pk %}">№{{ order.number }}</a></td>
+                <td>{{ order.created_at|date:"d.m.Y H:i T" }}</td><td>{{ order.item_count }}</td>
+                <td class="nowrap">{{ order.total|rubles }}</td>
+                <td>{% include "panel/order_status.html" with status=order.cooking_status %}</td>
+                <td>{% include "panel/order_status.html" with status=order.payment_status %}</td>
+                <td>{{ order.created_by_user.username|default:"—" }}</td>
+                <td>{{ order.created_by_device.name|default:"—" }}</td>
+            </tr>
+            {% empty %}<tr><td colspan="8">Заказов по этим условиям нет.</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% include "panel/pagination.html" %}
+</section>
+{% endblock %}

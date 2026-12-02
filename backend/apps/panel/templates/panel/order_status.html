@@ -1,0 +1,2 @@
+{% load panel_orders %}
+<span class="pill {% if status == 'READY' or status == 'PAID' %}ok{% elif status == 'CANCELLED' %}bad{% elif status == 'PREPARING' or status == 'IN_PROGRESS' %}busy{% endif %}">{{ status|order_status }}</span>
