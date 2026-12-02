@@ -7,6 +7,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import ru.vkysno.app.core.database.KitchenItemDao
+import ru.vkysno.app.core.database.CustomerSyncStatus
 import ru.vkysno.app.core.database.KitchenItemEntity
 import ru.vkysno.app.core.database.LocalOrderDao
 import ru.vkysno.app.core.database.LocalOrderSyncStatus
@@ -93,7 +94,13 @@ class SyncEngine @Inject constructor(
                     result = result.copy(attempted = result.attempted + 1)
 
                     val attempt = try {
-                        httpSender.send(claimed, tick)
+                        val customerScoped = claimed.operationType == OutboxOperationType.CUSTOMER_REGISTER ||
+                            (claimed.operationType == OutboxOperationType.ORDER_CREATE && claimed.dependsOnOperationId != null)
+                        if (customerScoped && deviceDao.get()?.id != claimed.deviceId) {
+                            OutboxHttpSender.HttpAttempt(OutboxSendDisposition.FailedFinal("CUSTOMER_DEVICE_CHANGED"))
+                        } else {
+                            httpSender.send(claimed, tick)
+                        }
                     } catch (e: CancellationException) {
                         withContext(NonCancellable) {
                             persistDispositionSafely(
@@ -121,6 +128,7 @@ class SyncEngine @Inject constructor(
                             orderDto = attempt.orderDto,
                             kitchenItemDto = attempt.kitchenItemDto,
                             nowEpochMs = tick,
+                            customerAttempt = attempt,
                         )
                     }
                     result = result.accumulate(persistedDisposition)
@@ -268,9 +276,10 @@ class SyncEngine @Inject constructor(
         orderDto: OrderDto?,
         kitchenItemDto: KitchenItemDto?,
         nowEpochMs: Long,
+        customerAttempt: OutboxHttpSender.HttpAttempt? = null,
     ): OutboxSendDisposition {
         return try {
-            persistDispositionAtomic(claimed, disposition, orderDto, kitchenItemDto, nowEpochMs)
+            persistDispositionAtomic(claimed, disposition, orderDto, kitchenItemDto, nowEpochMs, customerAttempt)
             disposition
         } catch (_: LocalMirrorMissingException) {
             val fallback = OutboxSendDisposition.UnknownResult(
@@ -289,10 +298,12 @@ class SyncEngine @Inject constructor(
         orderDto: OrderDto?,
         kitchenItemDto: KitchenItemDto?,
         nowEpochMs: Long,
+        customerAttempt: OutboxHttpSender.HttpAttempt?,
     ) {
         database.withTransaction {
             writeOutboxState(claimed, disposition)
             when (claimed.operationType) {
+                OutboxOperationType.CUSTOMER_REGISTER -> applyCustomer(claimed, disposition, customerAttempt, nowEpochMs)
                 OutboxOperationType.ORDER_CREATE -> applyCreateSideEffects(
                     claimed = claimed,
                     disposition = disposition,
@@ -327,6 +338,58 @@ class SyncEngine @Inject constructor(
                     }",
                     nowEpochMs = nowEpochMs,
                 )
+            }
+        }
+    }
+
+    private suspend fun applyCustomer(
+        claimed: OutboxOperationEntity,
+        disposition: OutboxSendDisposition,
+        attempt: OutboxHttpSender.HttpAttempt?,
+        now: Long,
+    ) {
+        val dao = database.localCustomerDao()
+        val row = dao.get(claimed.entityId) ?: throw LocalMirrorMissingException(claimed.entityId)
+        val result = attempt?.customer
+        val matchId = attempt?.matchId
+        val updated = when {
+            disposition is OutboxSendDisposition.Confirmed && result != null -> {
+                val replacement = attempt.replacementQr
+                val qrValid = result.status == "ACTIVE" && (result.qrValid || replacement != null)
+                val qrPending = result.status == "ACTIVE" && !qrValid
+                row.copy(
+                    serverId = result.id, customerStatus = result.status,
+                    phoneVerified = result.phoneVerified ?: row.phoneVerified,
+                    emailVerified = result.emailVerified ?: row.emailVerified,
+                    syncStatus = if (qrPending) CustomerSyncStatus.QR_PENDING.name else CustomerSyncStatus.SYNCED.name,
+                    qrValid = qrValid, encryptedQr = replacement ?: row.encryptedQr,
+                    lastSyncError = if (qrPending) "CUSTOMER_QR_PENDING" else null,
+                )
+            }
+            disposition is OutboxSendDisposition.Confirmed && matchId != null -> row.copy(
+                syncStatus = CustomerSyncStatus.MATCH_REQUIRED.name,
+                matchRequestId = matchId, lastSyncError = "CUSTOMER_MATCH_REQUIRED",
+            )
+            disposition is OutboxSendDisposition.Conflict -> row.copy(
+                syncStatus = CustomerSyncStatus.CONFLICT.name, qrValid = false, lastSyncError = disposition.lastError,
+            )
+            disposition is OutboxSendDisposition.FailedFinal -> row.copy(
+                syncStatus = CustomerSyncStatus.FAILED.name, qrValid = false, lastSyncError = disposition.lastError,
+            )
+            disposition is OutboxSendDisposition.AuthBlocked -> row.copy(lastSyncError = disposition.lastError)
+            disposition is OutboxSendDisposition.RetryWait -> row.copy(lastSyncError = disposition.lastError)
+            disposition is OutboxSendDisposition.UnknownResult -> row.copy(lastSyncError = disposition.lastError)
+            else -> throw LocalMirrorMissingException(claimed.entityId)
+        }
+        if (dao.update(updated.copy(updatedAtEpochMs = now)) != 1) throw LocalMirrorMissingException(claimed.entityId)
+        if ((disposition is OutboxSendDisposition.Conflict || disposition is OutboxSendDisposition.FailedFinal) &&
+            row.matchRequestId == null && row.serverId == null
+        ) {
+            for (dependent in outboxDao.getDependents(claimed.operationId)) {
+                if (dependent.operationType != OutboxOperationType.ORDER_CREATE || dependent.status == OutboxStatus.CONFIRMED) continue
+                val conflict = OutboxSendDisposition.Conflict("CUSTOMER_REGISTRATION_FAILED")
+                writeOutboxState(dependent, conflict)
+                applyCreateSideEffects(dependent, conflict, null, now)
             }
         }
     }

@@ -31,7 +31,7 @@ data class OutboxOperationEntity(
      * order UUID for create/payment.
      */
     val entityId: String,
-    /** Exact serialized REST request body. */
+    /** Frozen REST body, stored as a versioned ciphertext for CUSTOMER_REGISTER. */
     val payload: String,
     val payloadHash: String,
     val createdAtEpochMs: Long,

@@ -1,6 +1,7 @@
 package ru.vkysno.app.core.database
 
 import androidx.room.Entity
+import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
@@ -10,10 +11,15 @@ import androidx.room.PrimaryKey
  */
 @Entity(
     tableName = "local_order",
+    foreignKeys = [ForeignKey(
+        entity = LocalCustomerEntity::class, parentColumns = ["localId"], childColumns = ["customerLocalId"],
+        onDelete = ForeignKey.RESTRICT,
+    )],
     indices = [
         Index(value = ["syncStatus"]),
         Index(value = ["createOperationId"], unique = true),
         Index(value = ["updatedAtEpochMs"]),
+        Index(value = ["customerLocalId"]),
     ],
 )
 data class LocalOrderEntity(
@@ -31,4 +37,5 @@ data class LocalOrderEntity(
     val createPayloadHash: String?,
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
+    val customerLocalId: String? = null,
 )

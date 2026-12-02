@@ -52,7 +52,11 @@ abstract class OutboxDao {
             OR EXISTS (
               SELECT 1 FROM outbox_operation dep
               WHERE dep.operationId = outbox_operation.dependsOnOperationId
-                AND dep.status = 'CONFIRMED'
+                AND (dep.status = 'CONFIRMED' OR (
+                    outbox_operation.operationType = 'ORDER_CREATE' AND dep.operationType = 'CUSTOMER_REGISTER'
+                    AND EXISTS (SELECT 1 FROM local_customer c WHERE c.operationId = dep.operationId
+                        AND (c.matchRequestId IS NOT NULL OR c.serverId IS NOT NULL))
+                ))
             )
           )
         ORDER BY createdAtEpochMs ASC
@@ -117,7 +121,11 @@ abstract class OutboxDao {
             OR EXISTS (
               SELECT 1 FROM outbox_operation dep
               WHERE dep.operationId = outbox_operation.dependsOnOperationId
-                AND dep.status = 'CONFIRMED'
+                AND (dep.status = 'CONFIRMED' OR (
+                    outbox_operation.operationType = 'ORDER_CREATE' AND dep.operationType = 'CUSTOMER_REGISTER'
+                    AND EXISTS (SELECT 1 FROM local_customer c WHERE c.operationId = dep.operationId
+                        AND (c.matchRequestId IS NOT NULL OR c.serverId IS NOT NULL))
+                ))
             )
           )
         """,
@@ -208,4 +216,10 @@ abstract class OutboxDao {
         nowEpochMs: Long,
         lastError: String = "lease_expired_recovery",
     ): Int
+
+    @Query("""
+        UPDATE outbox_operation SET status = 'PENDING', nextRetryAtEpochMs = NULL
+        WHERE operationId = :operationId AND operationType = 'CUSTOMER_REGISTER' AND status = 'CONFIRMED'
+    """)
+    abstract suspend fun requeueCustomer(operationId: String): Int
 }

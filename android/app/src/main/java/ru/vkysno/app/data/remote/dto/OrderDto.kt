@@ -14,6 +14,7 @@ data class CreateOrderRequestDto(
     @Json(name = "bonus_to_spend") val bonusToSpend: Int = 0,
     @Json(name = "promotion_ids") val promotionIds: List<String> = emptyList(),
     val items: List<CreateOrderItemDto>,
+    @Json(name = "customer_local_id") val customerLocalId: String? = null,
 )
 
 @JsonClass(generateAdapter = true)

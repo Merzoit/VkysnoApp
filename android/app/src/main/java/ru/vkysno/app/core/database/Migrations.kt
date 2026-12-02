@@ -283,5 +283,32 @@ object Migrations {
         }
     }
 
-    val ALL = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+    val MIGRATION_4_5 = object : Migration(4, 5) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("""
+                CREATE TABLE local_customer (
+                    localId TEXT NOT NULL PRIMARY KEY, deviceId TEXT NOT NULL, operationId TEXT NOT NULL,
+                    serverId TEXT, firstName TEXT NOT NULL, lastName TEXT, phone TEXT NOT NULL,
+                    birthDate TEXT NOT NULL, email TEXT, phoneVerified INTEGER NOT NULL,
+                    emailVerified INTEGER NOT NULL, customerStatus TEXT NOT NULL, syncStatus TEXT NOT NULL,
+                    matchRequestId TEXT, encryptedQr TEXT NOT NULL, qrValid INTEGER NOT NULL,
+                    createdAtEpochMs INTEGER NOT NULL, updatedAtEpochMs INTEGER NOT NULL, lastSyncError TEXT
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX index_local_customer_serverId ON local_customer (serverId)")
+            db.execSQL("CREATE UNIQUE INDEX index_local_customer_operationId ON local_customer (operationId)")
+            db.execSQL("""
+                CREATE TABLE local_customer_consent (
+                    localId TEXT NOT NULL, kind TEXT NOT NULL, version TEXT, source TEXT NOT NULL,
+                    accepted INTEGER NOT NULL, acceptedAtEpochMs INTEGER NOT NULL, operatorId TEXT,
+                    PRIMARY KEY (localId, kind),
+                    FOREIGN KEY (localId) REFERENCES local_customer (localId) ON DELETE CASCADE
+                )
+            """.trimIndent())
+            db.execSQL("ALTER TABLE local_order ADD COLUMN customerLocalId TEXT REFERENCES local_customer(localId) ON DELETE RESTRICT")
+            db.execSQL("CREATE INDEX index_local_order_customerLocalId ON local_order (customerLocalId)")
+        }
+    }
+
+    val ALL = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
 }

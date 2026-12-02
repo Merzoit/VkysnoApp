@@ -503,7 +503,7 @@ class OfflineSyncRoomTest {
         helper.close()
 
         val migrated = Room.databaseBuilder(context, VkysnoDatabase::class.java, name)
-            .addMigrations(Migrations.MIGRATION_3_4)
+            .addMigrations(Migrations.MIGRATION_3_4, Migrations.MIGRATION_4_5)
             .allowMainThreadQueries()
             .build()
         try {

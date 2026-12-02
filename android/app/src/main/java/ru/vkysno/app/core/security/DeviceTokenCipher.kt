@@ -14,7 +14,8 @@ import javax.inject.Singleton
  * Plaintext Device Token must never be logged or shown in UI.
  */
 @Singleton
-class DeviceTokenCipher @Inject constructor() {
+class DeviceTokenCipher internal constructor(private val alias: String) {
+    @Inject constructor() : this(KEY_ALIAS)
 
     fun encrypt(plaintext: String): EncryptedPayload {
         return AesGcmCrypto.encrypt(plaintext, getOrCreateKey())
@@ -32,14 +33,14 @@ class DeviceTokenCipher @Inject constructor() {
 
     fun deleteKey() {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        if (keyStore.containsAlias(KEY_ALIAS)) {
-            keyStore.deleteEntry(KEY_ALIAS)
+        if (keyStore.containsAlias(alias)) {
+            keyStore.deleteEntry(alias)
         }
     }
 
     fun hasKey(): Boolean {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        return keyStore.containsAlias(KEY_ALIAS)
+        return keyStore.containsAlias(alias)
     }
 
     private fun getOrCreateKey(): SecretKey {
@@ -49,7 +50,7 @@ class DeviceTokenCipher @Inject constructor() {
             ANDROID_KEYSTORE,
         )
         val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
+            alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -63,8 +64,8 @@ class DeviceTokenCipher @Inject constructor() {
 
     private fun getExistingKey(): SecretKey? {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        if (!keyStore.containsAlias(KEY_ALIAS)) return null
-        return (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
+        if (!keyStore.containsAlias(alias)) return null
+        return (keyStore.getEntry(alias, null) as? KeyStore.SecretKeyEntry)?.secretKey
     }
 
     companion object {

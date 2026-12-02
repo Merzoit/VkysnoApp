@@ -21,6 +21,14 @@ import ru.vkysno.app.data.remote.dto.PairDeviceRequestDto
 import ru.vkysno.app.data.remote.dto.PairDeviceResponseDto
 
 interface VkysnoApi {
+    @POST("api/v1/customers/sync/")
+    suspend fun syncCustomer(@Body body: okhttp3.RequestBody): Response<ru.vkysno.app.data.remote.dto.CustomerSyncDto>
+
+    @GET("api/v1/customers/qr/display/")
+    suspend fun customerQr(
+        @retrofit2.http.Query("local_id") localId: String,
+    ): Response<ru.vkysno.app.data.remote.dto.CustomerQrDto>
+
     @GET("api/health/")
     suspend fun health(): Response<HealthResponseDto>
 

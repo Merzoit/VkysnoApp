@@ -2,10 +2,13 @@ package ru.vkysno.app.core.sync
 
 import com.squareup.moshi.Moshi
 import kotlinx.coroutines.CancellationException
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import retrofit2.Response
 import ru.vkysno.app.core.database.OutboxOperationEntity
 import ru.vkysno.app.core.database.OutboxOperationType
 import ru.vkysno.app.core.database.OutboxTargetKind
+import ru.vkysno.app.core.security.CustomerSecrets
 import ru.vkysno.app.data.remote.NetworkErrorMapper
 import ru.vkysno.app.data.remote.VkysnoApi
 import ru.vkysno.app.data.remote.dto.ConfirmPaymentRequestDto
@@ -13,6 +16,10 @@ import ru.vkysno.app.data.remote.dto.CreateOrderRequestDto
 import ru.vkysno.app.data.remote.dto.KitchenItemDto
 import ru.vkysno.app.data.remote.dto.KitchenStatusUpdateRequestDto
 import ru.vkysno.app.data.remote.dto.OrderDto
+import ru.vkysno.app.data.remote.dto.CustomerErrorEnvelope
+import ru.vkysno.app.data.remote.dto.CustomerRegistrationDto
+import ru.vkysno.app.data.remote.dto.CustomerSyncDto
+import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -25,6 +32,7 @@ class OutboxHttpSender @Inject constructor(
     private val api: VkysnoApi,
     private val moshi: Moshi,
     private val errorMapper: NetworkErrorMapper,
+    private val customerSecrets: CustomerSecrets = CustomerSecrets(),
 ) {
     private val createAdapter by lazy { moshi.adapter(CreateOrderRequestDto::class.java) }
     private val paymentAdapter by lazy { moshi.adapter(ConfirmPaymentRequestDto::class.java) }
@@ -36,6 +44,9 @@ class OutboxHttpSender @Inject constructor(
         val disposition: OutboxSendDisposition,
         val orderDto: OrderDto? = null,
         val kitchenItemDto: KitchenItemDto? = null,
+        val customer: CustomerSyncDto? = null,
+        val matchId: String? = null,
+        val replacementQr: String? = null,
     )
 
     suspend fun send(
@@ -44,6 +55,7 @@ class OutboxHttpSender @Inject constructor(
     ): HttpAttempt {
         return try {
             when (op.operationType) {
+                OutboxOperationType.CUSTOMER_REGISTER -> sendCustomer(op, nowEpochMs)
                 OutboxOperationType.ORDER_CREATE -> sendCreate(op, nowEpochMs)
                 OutboxOperationType.ORDER_CONFIRM_PAYMENT -> sendPayment(op, nowEpochMs)
                 OutboxOperationType.KITCHEN_ITEM_STATUS -> sendKitchen(op, nowEpochMs)
@@ -51,6 +63,9 @@ class OutboxHttpSender @Inject constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (op.operationType == OutboxOperationType.CUSTOMER_REGISTER) {
+                return HttpAttempt(customerUnknown(op, nowEpochMs))
+            }
             HttpAttempt(
                 OutboxErrorClassifier.classify(
                     type = op.operationType,
@@ -61,6 +76,76 @@ class OutboxHttpSender @Inject constructor(
             )
         }
     }
+
+    private suspend fun sendCustomer(op: OutboxOperationEntity, now: Long): HttpAttempt {
+        val plaintext = try {
+            customerSecrets.open(op.payload)
+        } catch (_: Exception) {
+            return HttpAttempt(OutboxSendDisposition.FailedFinal("CUSTOMER_PAYLOAD_UNAVAILABLE"))
+        }
+        val adapter = moshi.adapter(CustomerRegistrationDto::class.java)
+        val request = decodePayload(plaintext, adapter, "CustomerRegistrationDto")
+        if (request?.operationId != op.operationId || request.payload.localId != op.entityId ||
+            request.type != "REGISTER" || !CustomerSecrets.validQr(request.payload.qrToken) ||
+            OutboxPayloadHasher.sha256Hex(plaintext) != op.payloadHash
+        ) {
+            return HttpAttempt(OutboxSendDisposition.FailedFinal("CUSTOMER_PAYLOAD_INTEGRITY"))
+        }
+        val response = api.syncCustomer(plaintext.toRequestBody("application/json".toMediaType()))
+        val code = response.code()
+        if (!response.isSuccessful) {
+            val retryCount = op.retryCount + 1
+            val nextAt = SyncBackoff.nextRetryAtEpochMs(now, retryCount, parseRetryAfterSeconds(response.headers()["Retry-After"]))
+            return when {
+                code == 409 -> {
+                    val body = response.errorBody()?.use {
+                        decodePayload(it.string(), moshi.adapter(CustomerErrorEnvelope::class.java), "CustomerError")
+                    }?.error
+                    val matchId = body?.details?.matchId
+                    if (body?.code == "CUSTOMER_MATCH_REQUIRED" && body.details?.status == "PENDING" &&
+                        matchId != null && isUuid(matchId)
+                    ) {
+                        HttpAttempt(OutboxSendDisposition.Confirmed("{}"), matchId = matchId)
+                    } else {
+                        val safeCode = body?.code?.takeIf {
+                            it in setOf("QR_TOKEN_CONFLICT", "IDEMPOTENCY_CONFLICT", "LOCAL_ID_CONFLICT")
+                        } ?: "CUSTOMER_CONFLICT"
+                        HttpAttempt(OutboxSendDisposition.Conflict(safeCode))
+                    }
+                }
+                code == 401 || code == 403 -> HttpAttempt(OutboxSendDisposition.AuthBlocked(
+                    retryCount, nextAt.coerceAtLeast(now + SyncBackoff.MAX_DELAY_MS), "CUSTOMER_AUTH",
+                ))
+                code == 408 -> HttpAttempt(customerUnknown(op, now))
+                code == 429 || code in 500..599 -> HttpAttempt(
+                    OutboxSendDisposition.RetryWait(retryCount, nextAt, "CUSTOMER_HTTP_$code"),
+                )
+                else -> HttpAttempt(OutboxSendDisposition.FailedFinal("CUSTOMER_HTTP_$code"))
+            }
+        }
+        val customer = response.body()?.takeIf {
+            isUuid(it.id) && it.status in setOf("ACTIVE", "BLOCKED", "PENDING_DELETION", "DELETED")
+        } ?: return HttpAttempt(customerUnknown(op, now))
+        val replacement = if (customer.status == "ACTIVE" && !customer.qrValid) {
+            try {
+                val canonical = api.customerQr(op.entityId).body()
+                canonical?.takeIf { it.id == customer.id && CustomerSecrets.validQr(it.qrToken) }
+                    ?.let { customerSecrets.sealQr(op.entityId, it.qrToken) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+        return HttpAttempt(OutboxSendDisposition.Confirmed("{}"), customer = customer, replacementQr = replacement)
+    }
+
+    private fun customerUnknown(op: OutboxOperationEntity, now: Long) = OutboxSendDisposition.UnknownResult(
+        op.retryCount + 1, SyncBackoff.nextRetryAtEpochMs(now, op.retryCount + 1), "CUSTOMER_RESULT_UNKNOWN",
+    )
+
+    private fun isUuid(value: String): Boolean =
+        runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false)
 
     private suspend fun sendCreate(op: OutboxOperationEntity, now: Long): HttpAttempt {
         val body = decodePayload(op.payload, createAdapter, "CreateOrderRequestDto")

@@ -103,6 +103,12 @@ class OperatorCreateOrderUseCaseImpl @Inject constructor(
 
                         val deviceId = deviceDao.get()?.id
                             ?: throw EnqueueConflictException(AppError.Unauthorized)
+                        val customer = draft.customerLocalId?.let { localId ->
+                            database.localCustomerDao().get(localId)?.takeIf {
+                                it.deviceId == deviceId && it.customerStatus == "ACTIVE" &&
+                                    it.syncStatus !in setOf("CONFLICT", "FAILED")
+                            } ?: throw EnqueueConflictException(AppError.Validation("Клиент недоступен для заказа"))
+                        }
 
                         val now = System.currentTimeMillis()
                         val order = LocalOrderEntity(
@@ -120,6 +126,7 @@ class OperatorCreateOrderUseCaseImpl @Inject constructor(
                             createPayloadHash = expectedHash,
                             createdAtEpochMs = now,
                             updatedAtEpochMs = now,
+                            customerLocalId = customer?.localId,
                         )
                         val items = draft.items.map { item ->
                             LocalOrderItemEntity(
@@ -144,6 +151,7 @@ class OperatorCreateOrderUseCaseImpl @Inject constructor(
                             payloadHash = expectedHash,
                             createdAtEpochMs = now,
                             status = OutboxStatus.PENDING,
+                            dependsOnOperationId = customer?.operationId,
                         )
                         localOrderDao.insertOrder(order)
                         localOrderDao.insertItems(items)
@@ -169,6 +177,9 @@ class OperatorCreateOrderUseCaseImpl @Inject constructor(
     ): AppError? {
         if (order.orderUuid != draft.orderId) {
             return mismatch("orderUuid")
+        }
+        if (order.customerLocalId != draft.customerLocalId) {
+            return mismatch("order.customerLocalId")
         }
         if (order.createOperationId != draft.operationId) {
             return mismatch("createOperationId")

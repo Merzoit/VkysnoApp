@@ -25,6 +25,7 @@ enum class OutboxOperationType {
     ORDER_CREATE,
     ORDER_CONFIRM_PAYMENT,
     KITCHEN_ITEM_STATUS,
+    CUSTOMER_REGISTER,
 }
 
 /**

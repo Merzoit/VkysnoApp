@@ -85,6 +85,7 @@ object OutboxErrorClassifier {
     ): OutboxSendDisposition {
         val code = error.code
         return when (type) {
+            OutboxOperationType.CUSTOMER_REGISTER -> OutboxSendDisposition.Conflict("CUSTOMER_CONFLICT")
             OutboxOperationType.ORDER_CREATE -> when (code) {
                 in createPriceConflicts -> OutboxSendDisposition.Conflict(
                     lastError = "$code: $detail",

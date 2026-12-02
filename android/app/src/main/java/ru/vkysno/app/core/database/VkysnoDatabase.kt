@@ -15,8 +15,10 @@ import androidx.room.TypeConverters
         OutboxOperationEntity::class,
         SyncStateEntity::class,
         KitchenItemEntity::class,
+        LocalCustomerEntity::class,
+        LocalCustomerConsentEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 @TypeConverters(Converters::class)
@@ -27,4 +29,5 @@ abstract class VkysnoDatabase : RoomDatabase() {
     abstract fun outboxDao(): OutboxDao
     abstract fun syncStateDao(): SyncStateDao
     abstract fun kitchenItemDao(): KitchenItemDao
+    abstract fun localCustomerDao(): LocalCustomerDao
 }

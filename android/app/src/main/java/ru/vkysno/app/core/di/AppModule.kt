@@ -150,6 +150,12 @@ object DatabaseModule {
 abstract class RepositoryModule {
     @Binds
     @Singleton
+    abstract fun bindCustomerRepository(
+        impl: ru.vkysno.app.data.repository.CustomerRepositoryImpl,
+    ): ru.vkysno.app.domain.repository.CustomerRepository
+
+    @Binds
+    @Singleton
     abstract fun bindDeviceRepository(impl: DeviceRepositoryImpl): DeviceRepository
 
     @Binds

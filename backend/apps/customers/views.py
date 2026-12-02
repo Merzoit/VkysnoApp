@@ -18,7 +18,7 @@ from apps.orders.permissions import IsOperatorWithDevice
 from .authentication import CustomerAuthentication, QR_REAUTH_AGE, lock_session, refresh_session
 from .errors import CustomerError
 from .identity import (
-    change_profile, digest, get_locked_customer, register_customer, require_active,
+    change_profile, digest, get_locked_customer, local_identity, register_customer, require_active,
     rotate_qr, set_marketing, sync_customer,
 )
 from .lifecycle import cancel_deletion, clear_block, request_deletion, review_deletion, set_block
@@ -95,6 +95,7 @@ def _sync_response(customer, match, *, created=False, qr_token=None, observed_qr
         token_status = QRStatus.REVOKED
     data = {
         "id": customer.pk, "status": customer.status,
+        "phone_verified": customer.phone_verified, "email_verified": customer.email_verified,
         "qr_status": token_status, "qr_valid": customer.status == CustomerStatus.ACTIVE and token_status == QRStatus.ACTIVE,
     }
     if qr_token is not None:
@@ -220,6 +221,17 @@ class OwnQRView(PrivateCustomerEndpoint):
 class POSQRView(POSCustomerEndpoint):
     @transaction.atomic
     def get(self, request):
+        if "local_id" in request.query_params:
+            if set(request.query_params) != {"local_id"} or "X-Customer-QR" in request.headers:
+                raise serializers.ValidationError("Specify only one customer identifier.")
+            local_id = serializers.UUIDField().run_validation(request.query_params["local_id"])
+            customer_id, match = local_identity(local_id, request.device)
+            if customer_id is None or (match is not None and match.status != RequestStatus.RESOLVED):
+                raise CustomerError("NOT_FOUND", "Customer not found.", 404)
+            customer = get_locked_customer(customer_id)
+            response = _display_qr(customer)
+            response.data["id"] = customer.pk
+            return response
         filters = _lookup_filters(request)
         if "phone" in filters:
             return _display_qr(_phone_customer(filters["phone"]))

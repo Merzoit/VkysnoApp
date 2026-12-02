@@ -22,6 +22,7 @@ class CreateOrderPayloadFactory @Inject constructor(
             operationId = draft.operationId,
             id = draft.orderId,
             customerId = null,
+            customerLocalId = draft.customerLocalId,
             comment = draft.comment,
             clientCreatedAt = draft.clientCreatedAt,
             menuVersion = draft.menuVersion,

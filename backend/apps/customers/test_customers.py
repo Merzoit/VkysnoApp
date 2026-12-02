@@ -312,6 +312,8 @@ def test_match_preserves_offline_order_and_links_only_after_phone_proof(operator
     assert first.status_code == 409 and first.json()["error"]["code"] == "CUSTOMER_MATCH_REQUIRED"
     assert client.post(ROOT + "sync/", operation, format="json").json() == first.json()
     match = CustomerMatchRequest.objects.get()
+    display = ROOT + "qr/display/"
+    assert client.get(display, {"local_id": local_id}).status_code == 404
     assert Customer.objects.count() == 1 and CustomerQRToken.objects.count() == 1
     assert client.post(ROOT + "qr/verify/", {"qr_token": qr}, format="json").data["valid"] is False
     order_data = make_order(product, customer_local_id=local_id)
@@ -322,6 +324,11 @@ def test_match_preserves_offline_order_and_links_only_after_phone_proof(operator
     with pytest.raises(CustomerError):
         resolve_verified_match(match.pk, "+79990001234")
     resolve_verified_match(match.pk, PHONE)
+    canonical = client.get(display, {"local_id": local_id})
+    assert canonical.json() == {"id": str(owner.pk), "qr_token": primary_qr}
+    another_device = make_staff(RoleCode.OPERATOR, registered_device=True)[0]
+    assert another_device.get(display, {"local_id": local_id}).status_code == 404
+    assert client.get(display, {"local_id": local_id, "phone": PHONE}).status_code == 400
     order.refresh_from_db()
     assert order.customer == owner
     assert (OrderItem.objects.get().unit_price_snapshot, KitchenTask.objects.count()) == (35000, 1)

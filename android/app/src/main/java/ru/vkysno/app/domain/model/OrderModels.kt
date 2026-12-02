@@ -19,6 +19,7 @@ data class CreateOrderDraft(
     val menuVersion: Int,
     val comment: String,
     val items: List<CreateOrderItemDraft>,
+    val customerLocalId: String? = null,
 )
 
 data class CreateOrderItemDraft(
