@@ -47,6 +47,7 @@ def order_detail(request, pk):
             "subtotal", "discount_total", "bonus_spent", "total", "cooking_status", "payment_status",
             "menu_version_snapshot", "payment_method", "paid_at", "payment_operation_id",
             "payment_confirmation_source", "created_by_user__username", "created_by_device__name",
+            "customer",
             "payment_confirmed_by__username",
         ),
         pk=pk,

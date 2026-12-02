@@ -1,0 +1,26 @@
+{% extends "panel/base.html" %}
+{% load panel_orders %}
+{% block actions %}<a class="button secondary" href="{% url 'panel:customer_deletions' %}">Запросы на удаление</a>{% endblock %}
+{% block content %}
+{% include "panel/filters.html" %}
+<section class="card">
+    <div class="scroll" tabindex="0" role="region" aria-label="Клиенты">
+        <table>
+            <thead><tr><th>Клиент</th><th>Телефон</th><th>Подтверждён</th><th>Дата рождения</th><th>Источник</th><th>Статус</th><th>Регистрация</th><th>Покупок</th><th>Сумма</th></tr></thead>
+            <tbody>
+            {% for customer in page %}
+            <tr>
+                <td><a href="{% url 'panel:customer' customer.pk %}">{% if customer.first_name %}{{ customer.first_name }} {{ customer.last_name }}{% else %}{{ customer.pk }}{% endif %}</a></td>
+                <td class="nowrap">{{ customer.phone|default:"—" }}</td><td>{{ customer.phone_verified|yesno:"Да,Нет" }}</td>
+                <td>{{ customer.birth_date|date:"d.m.Y"|default:"—" }}</td><td>{{ customer.registration_source }}</td>
+                <td>{% include "panel/customer_status.html" with status=customer.status %}</td>
+                <td>{{ customer.created_at|date:"d.m.Y H:i T" }}</td><td>{{ customer.purchases.count }}</td>
+                <td class="nowrap">{{ customer.purchases.total|rubles }}</td>
+            </tr>
+            {% empty %}<tr><td colspan="9">Клиентов по этим условиям нет.</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% include "panel/pagination.html" %}
+</section>
+{% endblock %}

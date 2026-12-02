@@ -1,0 +1,122 @@
+{% extends "panel/base.html" %}
+{% load panel_orders %}
+{% block actions %}
+<div class="actions">
+    <a class="button secondary" href="{% url 'panel:customers' %}">К клиентам</a>
+    <a class="button secondary" href="{% url 'panel:customer_deletions' %}">Запросы на удаление</a>
+    {% if customer.status == "ACTIVE" or customer.status == "BLOCKED" %}
+    <a class="button" href="{% url 'panel:customer_edit' customer.pk %}">Редактировать</a>
+    {% endif %}
+</div>
+{% endblock %}
+{% block content %}
+<section class="card">
+    <h2>Профиль</h2>
+    {% include "panel/customer_status.html" with status=customer.status %}
+    <dl class="facts">
+        <div><dt>UUID</dt><dd class="identifier">{{ customer.pk }}</dd></div>
+        <div><dt>Имя</dt><dd>{{ customer.first_name|default:"—" }}</dd></div>
+        <div><dt>Фамилия</dt><dd>{{ customer.last_name|default:"—" }}</dd></div>
+        <div><dt>Телефон</dt><dd>{{ customer.phone|default:"—" }}</dd></div>
+        <div><dt>Телефон подтверждён</dt><dd>{{ customer.phone_verified|yesno:"Да,Нет" }}</dd></div>
+        <div><dt>Дата рождения</dt><dd>{{ customer.birth_date|date:"d.m.Y"|default:"—" }}</dd></div>
+        <div><dt>Email</dt><dd>{{ customer.email|default:"—" }}</dd></div>
+        <div><dt>Email подтверждён</dt><dd>{{ customer.email_verified|yesno:"Да,Нет" }}</dd></div>
+        <div><dt>Источник</dt><dd>{{ customer.registration_source }}</dd></div>
+        <div><dt>Регистрация</dt><dd>{{ customer.created_at|date:"d.m.Y H:i T" }}</dd></div>
+        <div><dt>Последнее изменение</dt><dd>{{ customer.updated_at|date:"d.m.Y H:i T" }}</dd></div>
+        <div><dt>Устройство регистрации</dt><dd>{% if customer.registration_device_id %}<a href="{% url 'panel:device' customer.registration_device_id %}">{{ customer.registration_device.name }}</a>{% else %}—{% endif %}</dd></div>
+    </dl>
+    {% if customer.status == "BLOCKED" %}
+    <dl class="facts">
+        <div><dt>Причина блокировки</dt><dd>{{ customer.block_reason|default:"—" }}</dd></div>
+        <div><dt>Заблокирован</dt><dd>{{ customer.blocked_at|date:"d.m.Y H:i T" }}</dd></div>
+        <div><dt>Администратор</dt><dd>{{ customer.blocked_by.username|default:"—" }}</dd></div>
+        <div><dt>Срок</dt><dd>{{ customer.block_until|date:"d.m.Y H:i T"|default:"Бессрочно" }}</dd></div>
+    </dl>
+    <details class="confirmation">
+        <summary class="button secondary">Разблокировать</summary>
+        <p>Действующий QR снова можно будет использовать. Клиенту потребуется войти заново.</p>
+        <form method="post" action="{% url 'panel:customer_unblock' customer.pk %}">
+            {% csrf_token %}<button type="submit" name="confirm" value="1">Подтвердить</button>
+        </form>
+    </details>
+    {% elif customer.status == "ACTIVE" %}
+    <details class="confirmation">
+        <summary class="button secondary">Заблокировать</summary>
+        <p>Клиентские сессии будут отозваны. Без срока блокировка бессрочная.</p>
+        <form class="form" method="post" action="{% url 'panel:customer_block' customer.pk %}">
+            {% csrf_token %}
+            <p>{{ block_form.reason.label_tag }}{{ block_form.reason }}</p>
+            <p>{{ block_form.until.label_tag }}{{ block_form.until }}</p>
+            <button type="submit" name="confirm" value="1">Подтвердить блокировку</button>
+        </form>
+    </details>
+    {% endif %}
+</section>
+<section class="card">
+    <h2>Согласия</h2>
+    <p class="note">Маркетинговое согласие · {{ customer.marketing_consent|yesno:"Принято,Нет" }}{% if customer.marketing_consent_updated_at %} · {{ customer.marketing_consent_updated_at|date:"d.m.Y H:i T" }}{% endif %}</p>
+    <div class="scroll" tabindex="0" role="region" aria-label="История согласий"><table>
+        <thead><tr><th>Тип</th><th>Решение</th><th>Версия</th><th>Источник</th><th>Дата</th><th>Оператор</th></tr></thead>
+        <tbody>
+        {% for consent in consents %}
+        <tr><td>{{ consent.kind }}</td><td>{{ consent.accepted|yesno:"Принято,Нет согласия" }}</td><td>{{ consent.version|default:"—" }}</td><td>{{ consent.source }}</td><td>{{ consent.accepted_at|date:"d.m.Y H:i T" }}</td><td>{{ consent.operator__username|default:"—" }}</td></tr>
+        {% empty %}<tr><td colspan="6">Согласия не зарегистрированы.</td></tr>{% endfor %}
+        </tbody>
+    </table></div>
+</section>
+<section class="card">
+    <h2>QR клиента</h2>
+    <p class="note">{% if active_qr %}Активный QR выпущен {{ active_qr.created_at|date:"d.m.Y H:i T" }}{% else %}Активного QR нет.{% endif %}</p>
+    {% if customer.status == "ACTIVE" %}
+    <div class="actions">
+        {% if active_qr %}<a class="button secondary" href="{% url 'panel:customer_qr' customer.pk %}" target="_blank" rel="noopener noreferrer">Показать QR</a>{% endif %}
+        <details class="confirmation">
+            <summary class="button secondary">Перевыпустить QR</summary>
+            <p>Прежний код перестанет работать.</p>
+            <form method="post" action="{% url 'panel:customer_qr_rotate' customer.pk %}">
+                {% csrf_token %}<input type="hidden" name="version" value="{{ qr_version }}">
+                <button type="submit" name="confirm" value="1">Подтвердить перевыпуск</button>
+            </form>
+        </details>
+    </div>
+    {% endif %}
+    <div class="scroll" tabindex="0" role="region" aria-label="История QR"><table>
+        <thead><tr><th>Статус</th><th>Выпущен</th><th>Кто выпустил</th><th>Отозван</th><th>Причина</th></tr></thead>
+        <tbody>
+        {% for token in qr_history %}
+            <tr><td>{{ token.status }}</td><td>{{ token.created_at|date:"d.m.Y H:i T" }}</td><td>{{ token.created_by__username|default:"—" }}</td><td>{{ token.revoked_at|date:"d.m.Y H:i T"|default:"—" }}</td><td>{{ token.revoked_reason|default:"—" }}</td></tr>
+        {% empty %}<tr><td colspan="5">QR ещё не выпускались.</td></tr>{% endfor %}
+        </tbody>
+    </table></div>
+</section>
+<section class="card" id="purchases">
+    <h2>Покупки</h2>
+    <p class="note">Покупок · {{ purchases.count }} · Сумма {{ purchases.total|rubles }}</p>
+    <div class="scroll" tabindex="0" role="region" aria-label="Покупки клиента"><table>
+        <thead><tr><th>Заказ</th><th>Дата</th><th>Сумма</th><th>Оплата</th><th>Приготовление</th></tr></thead>
+        <tbody>
+        {% for order in page %}
+            <tr><td><a href="{% url 'panel:order' order.pk %}">№{{ order.number }}</a><small class="identifier muted">{{ order.pk }}</small></td>
+                <td>{{ order.created_at|date:"d.m.Y H:i T" }}</td><td class="nowrap">{{ order.total|rubles }}</td>
+                <td>{% include "panel/order_status.html" with status=order.payment_status %}</td><td>{% include "panel/order_status.html" with status=order.cooking_status %}</td></tr>
+        {% empty %}<tr><td colspan="5">Оплаченных неотменённых заказов нет.</td></tr>{% endfor %}
+        </tbody>
+    </table></div>
+    {% include "panel/pagination.html" %}
+</section>
+<section class="card">
+    <h2>Журнал действий</h2>
+    <div class="scroll" tabindex="0" role="region" aria-label="Журнал действий клиента"><table>
+        <thead><tr><th>Время</th><th>Действие</th><th>Исполнитель</th><th>Устройство</th></tr></thead>
+        <tbody>
+        {% for event in audit_rows %}
+            <tr><td>{{ event.created_at|date:"d.m.Y H:i T" }}</td>
+                <td>{{ event.description }}<small class="identifier muted">{{ event.action }}</small></td>
+                <td>{{ event.actor_user__username|default:"—" }}</td><td>{{ event.device__name|default:"—" }}</td></tr>
+        {% empty %}<tr><td colspan="4">Событий пока нет.</td></tr>{% endfor %}
+        </tbody>
+    </table></div>
+</section>
+{% endblock %}

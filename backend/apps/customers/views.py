@@ -12,7 +12,7 @@ from rest_framework_simplejwt.authentication import JWTAuthentication
 
 from apps.accounts.models import RoleCode
 from apps.devices.models import DeviceType
-from apps.orders.models import CookingStatus, Order, PaymentStatus
+from apps.orders.models import Order
 from apps.orders.permissions import IsOperatorWithDevice
 
 from .authentication import CustomerAuthentication, QR_REAUTH_AGE, lock_session, refresh_session
@@ -27,6 +27,7 @@ from .models import (
     CustomerStatus, QRStatus, RequestStatus,
 )
 from .qr_storage import decrypt_qr
+from .purchases import paid_purchases
 from .serializers import (
     BlockInput, CustomerProfile, CustomerSummary, DeletionReviewInput, LookupInput,
     MarketingInput, POSRegisterInput, ProfileInput, QRInput, RefreshInput, SyncInput,
@@ -344,9 +345,7 @@ class MyOrdersView(PrivateCustomerEndpoint):
     def get(self, request):
         customer, _ = lock_session(request)
         require_active(customer)
-        orders = Order.objects.filter(customer=customer, payment_status=PaymentStatus.PAID).exclude(
-            cooking_status=CookingStatus.CANCELLED,
-        )
+        orders = paid_purchases(Order.objects.filter(customer=customer))
         totals = orders.aggregate(
             count=Count("pk"), total=Sum("total", default=0),
             first_order_at=Min("created_at"), last_order_at=Max("created_at"),

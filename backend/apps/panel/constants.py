@@ -2,6 +2,6 @@
 DEVICE_ONLINE_WITHIN_SECONDS = 30 * 60
 
 PENDING_SECTIONS = (
-    "Клиенты", "База данных",
+    "База данных",
     "Журнал действий", "Настройки",
 )

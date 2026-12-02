@@ -17,6 +17,7 @@
             <a href="{% url 'panel:employees' %}" {% if section == "employees" %}aria-current="page"{% endif %}>Сотрудники</a>
             <a href="{% url 'panel:menu_categories' %}" {% if section == "menu" %}aria-current="page"{% endif %}>Меню</a>
             <a href="{% url 'panel:orders' %}" {% if section == "orders" %}aria-current="page"{% endif %}>Заказы</a>
+            <a href="{% url 'panel:customers' %}" {% if section == "customers" %}aria-current="page"{% endif %}>Клиенты</a>
             {% for section in pending_sections %}
             <span class="pending" aria-disabled="true">{{ section }} <small>В разработке</small></span>
             {% endfor %}

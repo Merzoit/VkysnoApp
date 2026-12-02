@@ -13,6 +13,7 @@ uvicorn[standard]>=0.32,<0.35
 whitenoise>=6.7,<7
 python-dotenv>=1.0,<2
 cryptography>=44,<51
+segno>=1.6,<2
 
 # tests
 pytest>=8.0,<9

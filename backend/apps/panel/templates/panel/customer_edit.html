@@ -1,0 +1,9 @@
+{% extends "panel/base.html" %}
+{% block actions %}<a class="button secondary" href="{% url 'panel:customer' customer.pk %}">К карточке</a>{% endblock %}
+{% block content %}
+<form class="card form" method="post">
+    {% csrf_token %}
+    {{ form.as_p }}
+    <button type="submit">Сохранить</button>
+</form>
+{% endblock %}

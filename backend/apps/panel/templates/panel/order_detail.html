@@ -15,6 +15,7 @@
         <div><dt>Обновлён</dt><dd>{{ order.updated_at|date:"d.m.Y H:i:s T" }}</dd></div>
         <div><dt>Сотрудник</dt><dd>{{ order.created_by_user.username|default:"—" }}</dd></div>
         <div><dt>Устройство</dt><dd>{{ order.created_by_device.name|default:"—" }}</dd></div>
+        {% if order.customer_id %}<div><dt>Клиент</dt><dd><a href="{% url 'panel:customer' order.customer_id %}#purchases">Покупки клиента</a></dd></div>{% endif %}
         <div><dt>Источник</dt><dd>{{ order.source }}</dd></div>
         <div><dt>Версия меню в заказе</dt><dd>{{ order.menu_version_snapshot }}</dd></div>
         <div><dt>Сумма позиций</dt><dd>{{ order.subtotal|rubles }}</dd></div>

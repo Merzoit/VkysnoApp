@@ -186,8 +186,7 @@ def rotate_qr(customer, *, actor=None):
     return raw_qr
 
 
-def change_profile(customer, data, *, actor=None, device=None):
-    require_active(customer)
+def _update_profile_fields(customer, data, *, actor=None, device=None):
     changed = []
     for field in ("first_name", "last_name", "birth_date", "email"):
         if field in data and getattr(customer, field) != data[field]:
@@ -200,8 +199,34 @@ def change_profile(customer, data, *, actor=None, device=None):
             fields.append("email_verified")
         customer.save(update_fields=fields)
         audit(customer, "UPDATED", actor=actor, device=device, payload={"fields": changed})
+
+
+def change_profile(customer, data, *, actor=None, device=None):
+    require_active(customer)
+    _update_profile_fields(customer, data, actor=actor, device=device)
     if "marketing_consent" in data:
         set_marketing(customer, data["marketing_consent"], CustomerSource.POS, actor=actor, device=device)
+
+
+@transaction.atomic
+def edit_customer_by_admin(customer_id, data, *, actor):
+    phone = normalize_phone(data["phone"])
+    validate_birth_date(data["birth_date"])
+    # Take the phone lock before the customer lock, as in phone confirmation.
+    lock_key("phone", phone)
+    customer = get_locked_customer(customer_id)
+    if customer.status not in (CustomerStatus.ACTIVE, CustomerStatus.BLOCKED):
+        require_active(customer)
+    if customer.phone != phone:
+        if Customer.objects.filter(phone=phone, phone_verified=True).exclude(pk=customer_id).exists():
+            raise CustomerError("CUSTOMER_SIGN_IN_REQUIRED", "The confirmed phone belongs to an existing account.")
+        customer.phone = phone
+        customer.phone_verified = False
+        customer.save(update_fields=["phone", "phone_verified", "updated_at"])
+        revoke_sessions(customer)
+        audit(customer, "PHONE_CHANGED", actor=actor)
+    _update_profile_fields(customer, data, actor=actor)
+    return customer
 
 
 def local_identity(local_id, device):
