@@ -1,0 +1,5 @@
+<details class="confirmation">
+    <summary class="button secondary">{{ label }}</summary>
+    <p>{{ explanation }}</p>
+    <form method="post" action="{{ target }}">{% csrf_token %}<button type="submit">Подтвердить</button></form>
+</details>

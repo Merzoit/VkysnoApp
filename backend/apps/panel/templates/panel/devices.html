@@ -1,0 +1,33 @@
+{% extends "panel/base.html" %}
+{% block actions %}
+<div class="actions">
+    <a class="button secondary" href="{% url 'panel:pairing_codes' %}">Коды подключения</a>
+    <a class="button" href="{% url 'panel:pairing_create' %}">Создать код подключения</a>
+</div>
+{% endblock %}
+{% block content %}
+{% include "panel/filters.html" %}
+<section class="card">
+    <div class="scroll" tabindex="0" role="region" aria-label="Зарегистрированные устройства">
+        <table>
+            <thead><tr><th>Название и UUID</th><th>Тип</th><th>Роль</th><th>Станция</th><th>Активность</th><th>Связь</th><th>Токен</th><th>Регистрация</th><th>Последнее подключение</th><th>Версия</th></tr></thead>
+            <tbody>
+            {% for device in page %}
+            <tr>
+                <td><a href="{% url 'panel:device' device.pk %}">{{ device.name }}</a><small class="muted identifier">{{ device.pk }}</small></td>
+                <td>{{ device.device_type }}</td><td>{{ device.role.code }}</td>
+                <td>{{ device.kitchen_station.code|default:"—" }}</td>
+                <td>{{ device.is_active|yesno:"Активно,Неактивно" }}</td>
+                <td>{% include "panel/device_status.html" %}</td>
+                <td>{% include "panel/token_status.html" %}</td>
+                <td>{{ device.registered_at|date:"d.m.Y H:i T" }}</td>
+                <td>{{ device.last_seen_at|date:"d.m.Y H:i T"|default:"—" }}</td>
+                <td>{{ device.app_version|default:"—" }}</td>
+            </tr>
+            {% empty %}<tr><td colspan="10">Устройств по этим условиям нет.</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% include "panel/pagination.html" %}
+</section>
+{% endblock %}

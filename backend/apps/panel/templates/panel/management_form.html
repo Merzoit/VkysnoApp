@@ -1,0 +1,15 @@
+{% extends "panel/base.html" %}
+{% block actions %}<a class="button secondary" href="{% url back %}">Назад к списку</a>{% endblock %}
+{% block content %}
+<form class="card form" method="post">
+    {% csrf_token %}
+    {{ form.as_p }}
+    {% if confirm %}
+    <details class="confirmation">
+        <summary class="button secondary">Проверить и сохранить</summary>
+        <p>Подтвердите изменения для этой учётной записи.</p>
+        <button type="submit">Подтвердить</button>
+    </details>
+    {% else %}<button type="submit">Сохранить</button>{% endif %}
+</form>
+{% endblock %}

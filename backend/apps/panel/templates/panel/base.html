@@ -12,7 +12,9 @@
     <aside class="sidebar">
         <a class="brand" href="{% url 'panel:dashboard' %}"><span class="mark">V</span> Vkysno</a>
         <nav aria-label="Разделы панели">
-            <a href="{% url 'panel:dashboard' %}" aria-current="page">Главная</a>
+            <a href="{% url 'panel:dashboard' %}" {% if not section %}aria-current="page"{% endif %}>Главная</a>
+            <a href="{% url 'panel:devices' %}" {% if section == "devices" %}aria-current="page"{% endif %}>Устройства</a>
+            <a href="{% url 'panel:employees' %}" {% if section == "employees" %}aria-current="page"{% endif %}>Сотрудники</a>
             {% for section in pending_sections %}
             <span class="pending" aria-disabled="true">{{ section }} <small>В разработке</small></span>
             {% endfor %}
@@ -24,7 +26,7 @@
     </aside>
     <main>
         <header class="top"><h1>{{ title }}</h1>{% block actions %}{% endblock %}</header>
-        {% for message in messages %}<p role="status" class="notice">{{ message }}</p>{% endfor %}
+        {% for message in messages %}<p role="status" class="notice {% if message.tags == 'error' %}bad{% endif %}">{{ message }}</p>{% endfor %}
         {% block content %}{% endblock %}
     </main>
 </div>

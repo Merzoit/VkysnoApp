@@ -17,6 +17,15 @@ class DeviceStats:
     never_seen: int
 
 
+def device_online_condition(*, within_seconds: int = DEVICE_ONLINE_WITHIN_SECONDS) -> Q:
+    return Q(
+        is_active=True,
+        token_revoked_at__isnull=True,
+        last_seen_at__isnull=False,
+        last_seen_at__gte=timezone.now() - timedelta(seconds=within_seconds),
+    )
+
+
 def collect_device_stats(*, within_seconds: int = DEVICE_ONLINE_WITHIN_SECONDS) -> DeviceStats:
     """
     Online = active device with last_seen_at within [within_seconds].
@@ -25,13 +34,9 @@ def collect_device_stats(*, within_seconds: int = DEVICE_ONLINE_WITHIN_SECONDS) 
     30 minutes (2×) so a healthy tablet stays online between heartbeats.
     Total and never seen include all registered devices, including disabled ones.
     """
-    now = timezone.now()
-    threshold = now - timedelta(seconds=within_seconds)
     counts = Device.objects.aggregate(
         total=Count("pk"),
-        online=Count("pk", filter=Q(
-            is_active=True, token_revoked_at__isnull=True, last_seen_at__gte=threshold,
-        )),
+        online=Count("pk", filter=device_online_condition(within_seconds=within_seconds)),
         never_seen=Count("pk", filter=Q(last_seen_at__isnull=True)),
     )
     return DeviceStats(

@@ -1,0 +1,40 @@
+{% extends "panel/base.html" %}
+{% block actions %}<a class="button secondary" href="{% url 'panel:devices' %}">К устройствам</a>{% endblock %}
+{% block content %}
+<section class="card">
+    <div class="actions">{% include "panel/device_status.html" %}{% include "panel/token_status.html" %}</div>
+    <dl class="facts">
+        <div><dt>UUID</dt><dd class="identifier">{{ device.pk }}</dd></div>
+        <div><dt>Тип</dt><dd>{{ device.device_type }}</dd></div>
+        <div><dt>Роль</dt><dd>{{ device.role.code }}</dd></div>
+        <div><dt>Станция</dt><dd>{{ device.kitchen_station.code|default:"—" }}</dd></div>
+        <div><dt>Активность</dt><dd>{{ device.is_active|yesno:"Активно,Неактивно" }}</dd></div>
+        <div><dt>Дата регистрации</dt><dd>{{ device.registered_at|date:"d.m.Y H:i T" }}</dd></div>
+        <div><dt>Последнее подключение</dt><dd>{{ device.last_seen_at|date:"d.m.Y H:i T"|default:"—" }}</dd></div>
+        <div><dt>Версия приложения</dt><dd>{{ device.app_version|default:"—" }}</dd></div>
+        <div><dt>Токен отозван</dt><dd>{{ device.token_revoked_at|date:"d.m.Y H:i T"|default:"—" }}</dd></div>
+    </dl>
+    {% if device.token_revoked_at %}
+    <p class="muted">Для повторного подключения зарегистрируйте планшет с новым кодом.</p>
+    {% else %}
+    <div class="actions">
+        {% if device.is_active %}
+            {% url 'panel:device_action' device.pk 'deactivate' as target %}
+            {% include "panel/confirm.html" with label="Деактивировать" explanation="Устройство отключится. Для повторного подключения понадобится новый код." %}
+        {% else %}
+            {% url 'panel:device_action' device.pk 'reactivate' as target %}
+            {% include "panel/confirm.html" with label="Активировать" explanation="Устройство снова сможет использовать действующий токен." %}
+        {% endif %}
+        {% url 'panel:device_action' device.pk 'revoke' as target %}
+        {% include "panel/confirm.html" with label="Отозвать доступ" explanation="Отзыв токена необратим. Планшет потребуется зарегистрировать заново." %}
+    </div>
+    {% endif %}
+</section>
+<section class="card">
+    <h2>Последние события</h2>
+    <ul class="event-list">
+        {% for event in events %}<li>{{ event.created_at|date:"d.m.Y H:i T" }} · {{ event.action }}</li>
+        {% empty %}<li class="muted">Записей пока нет.</li>{% endfor %}
+    </ul>
+</section>
+{% endblock %}

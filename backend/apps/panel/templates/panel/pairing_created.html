@@ -1,0 +1,30 @@
+{% extends "panel/base.html" %}
+{% block actions %}<a class="button secondary" href="{% url 'panel:pairing_codes' %}">К списку кодов</a>{% endblock %}
+{% block content %}
+<section class="card">
+    <p>Введите код на планшете до {{ expires_at|date:"d.m.Y H:i T" }}. Скопируйте его сейчас. Эта страница показывает код один раз.</p>
+    <div class="actions pairing-result">
+        <code class="pairing-code" id="pairing-code">{{ code }}</code>
+        <button type="button" id="copy-code">Копировать</button>
+        <span role="status" id="copy-status"></span>
+    </div>
+</section>
+<script>
+    const code = document.getElementById("pairing-code");
+    const copy = document.getElementById("copy-code");
+    const status = document.getElementById("copy-status");
+    copy.addEventListener("click", async () => {
+        try {
+            await navigator.clipboard.writeText(code.textContent);
+            status.textContent = "Код скопирован.";
+        } catch {
+            status.textContent = "Выделите и скопируйте код вручную.";
+        }
+    });
+    window.addEventListener("pagehide", () => {
+        code.textContent = "";
+        copy.disabled = true;
+        status.textContent = "Код больше недоступен на этой странице.";
+    });
+</script>
+{% endblock %}

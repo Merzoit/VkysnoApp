@@ -1,0 +1,6 @@
+<form class="card filters" method="get" role="search">
+    {% for field in filters %}
+    <div>{{ field.label_tag }}{{ field }}{{ field.errors }}</div>
+    {% endfor %}
+    <div class="actions"><button type="submit">Применить</button><a href="{{ request.path }}">Сбросить</a></div>
+</form>

@@ -54,6 +54,20 @@ tbody tr:last-child td { border-bottom: 0; }
 .secondary { background: #e6eee8; color: var(--green); }
 .secondary:hover { color: var(--ink); }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; }
+.filters label { display: block; color: var(--muted); font-size: .85rem; }
+.filters input, .filters select { padding: 8px; border: 1px solid var(--line); border-radius: 8px; font: inherit; max-width: 100%; }
+.pagination { margin-top: 16px; }
+.identifier { display: block; overflow-wrap: anywhere; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr)); gap: 16px; }
+.facts dt { color: var(--muted); font-size: .85rem; }
+.facts dd { margin: 0; }
+.confirmation summary { list-style: none; }
+.confirmation summary::-webkit-details-marker { display: none; }
+.confirmation p { margin: 8px 0; }
+.event-list { margin: 0; padding-left: 20px; }
+.pairing-result { margin-top: 16px; }
+.pairing-code { font-size: 1.65rem; font-weight: 700; letter-spacing: .12em; }
 .pagination { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 16px; }
 .form { max-width: 680px; }
 .form p { margin-bottom: 14px; }
