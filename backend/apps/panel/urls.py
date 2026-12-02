@@ -1,7 +1,7 @@
 from django.contrib.auth.views import LogoutView
 from django.urls import path
 
-from . import management_views, views
+from . import management_views, menu_views, views
 from .access import panel_admin_required
 
 app_name = "panel"
@@ -20,4 +20,10 @@ urlpatterns = [
     path("employees/new/", management_views.employee_create, name="employee_create"),
     path("employees/<uuid:pk>/edit/", management_views.employee_edit, name="employee_edit"),
     path("employees/<uuid:pk>/password/", management_views.employee_password, name="employee_password"),
+    path("menu/", menu_views.categories, name="menu_categories"),
+    path("menu/categories/new/", menu_views.category_form, name="menu_category_create"),
+    path("menu/categories/<uuid:pk>/edit/", menu_views.category_form, name="menu_category_edit"),
+    path("menu/products/", menu_views.products, name="menu_products"),
+    path("menu/products/new/", menu_views.product_form, name="menu_product_create"),
+    path("menu/products/<uuid:pk>/edit/", menu_views.product_form, name="menu_product_edit"),
 ]

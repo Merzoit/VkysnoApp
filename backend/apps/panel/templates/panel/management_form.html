@@ -7,8 +7,8 @@
     {% if confirm %}
     <details class="confirmation">
         <summary class="button secondary">Проверить и сохранить</summary>
-        <p>Подтвердите изменения для этой учётной записи.</p>
-        <button type="submit">Подтвердить</button>
+        <p>{{ confirmation_text|default:"Подтвердите изменения для этой учётной записи." }}</p>
+        <button type="submit" name="confirm" value="1">Подтвердить</button>
     </details>
     {% else %}<button type="submit">Сохранить</button>{% endif %}
 </form>

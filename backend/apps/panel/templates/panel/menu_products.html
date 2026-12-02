@@ -1,0 +1,35 @@
+{% extends "panel/base.html" %}
+{% block actions %}<a class="button" href="{% url 'panel:menu_product_create' %}">Добавить блюдо</a>{% endblock %}
+{% block content %}
+{% include "panel/menu_tabs.html" %}
+{% include "panel/filters.html" %}
+<section class="card">
+    <div class="scroll" tabindex="0" role="region" aria-label="Блюда">
+        <table>
+            <thead><tr><th>Название</th><th>Категория</th><th>Цена</th><th>Активность</th><th>Доступность</th><th>Станции</th><th>Порядок</th></tr></thead>
+            <tbody>
+            {% for product in page %}
+            <tr>
+                <td><a href="{% url 'panel:menu_product_edit' product.pk %}">{{ product.name }}</a></td>
+                <td>{{ product.category.name }}</td>
+                <td class="nowrap">{{ product.price_display }} ₽</td>
+                <td>{% if product.is_active %}<span class="pill ok">Активно</span>
+                    {% else %}<span class="pill">Неактивно</span>{% endif %}</td>
+                <td>
+                    {% if product.is_available %}<span class="pill ok">Доступно</span>
+                    {% else %}<span class="pill bad">Стоп-лист</span>{% endif %}
+                    {% if not product.category.is_active %}<small class="muted identifier">Категория скрыта</small>
+                    {% elif not product.is_active %}<small class="muted identifier">Блюдо скрыто</small>{% endif %}
+                </td>
+                <td>{% for station in product.panel_stations %}
+                    <span class="pill">{{ station.code }}</span>
+                    {% empty %}<span class="pill">{{ product.kitchen_station.code }}</span>{% endfor %}</td>
+                <td>{{ product.sort_order }}</td>
+            </tr>
+            {% empty %}<tr><td colspan="7">Блюд по этим условиям нет.</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% include "panel/pagination.html" %}
+</section>
+{% endblock %}

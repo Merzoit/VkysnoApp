@@ -1,0 +1,4 @@
+<nav class="menu-tabs actions" aria-label="Разделы меню">
+    <a class="button secondary" href="{% url 'panel:menu_categories' %}" {% if menu_tab == "categories" %}aria-current="page"{% endif %}>Категории</a>
+    <a class="button secondary" href="{% url 'panel:menu_products' %}" {% if menu_tab == "products" %}aria-current="page"{% endif %}>Блюда</a>
+</nav>

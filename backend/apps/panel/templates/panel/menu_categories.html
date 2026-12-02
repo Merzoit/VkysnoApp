@@ -1,0 +1,26 @@
+{% extends "panel/base.html" %}
+{% block actions %}<a class="button" href="{% url 'panel:menu_category_create' %}">Добавить категорию</a>{% endblock %}
+{% block content %}
+{% include "panel/menu_tabs.html" %}
+{% include "panel/filters.html" %}
+<section class="card">
+    <div class="scroll" tabindex="0" role="region" aria-label="Категории меню">
+        <table>
+            <thead><tr><th>Название</th><th>Описание</th><th>Порядок</th><th>Активность</th><th>Блюд</th></tr></thead>
+            <tbody>
+            {% for category in page %}
+            <tr>
+                <td><a href="{% url 'panel:menu_category_edit' category.pk %}">{{ category.name }}</a></td>
+                <td>{{ category.description|default:"—" }}</td>
+                <td>{{ category.sort_order }}</td>
+                <td>{% if category.is_active %}<span class="pill ok">Активна</span>
+                    {% else %}<span class="pill">Неактивна</span>{% endif %}</td>
+                <td>{{ category.product_count }}</td>
+            </tr>
+            {% empty %}<tr><td colspan="5">Категорий по этим условиям нет.</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% include "panel/pagination.html" %}
+</section>
+{% endblock %}

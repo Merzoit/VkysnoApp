@@ -124,5 +124,5 @@ def test_listener_routes_are_disjoint(client, settings, administrator):
     assert client.get("/api/health/").status_code == 200
     settings.ROOT_URLCONF = "config.panel_urls"
     client.force_login(administrator)
-    for path in ("/api/health/", "/api/v1/menu/", "/admin/", "/database/", "/menu/"):
+    for path in ("/api/health/", "/api/v1/menu/", "/admin/", "/database/"):
         assert client.get(path).status_code == 404

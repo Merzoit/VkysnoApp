@@ -58,6 +58,10 @@ tbody tr:last-child td { border-bottom: 0; }
 .filters label { display: block; color: var(--muted); font-size: .85rem; }
 .filters input, .filters select { padding: 8px; border: 1px solid var(--line); border-radius: 8px; font: inherit; max-width: 100%; }
 .pagination { margin-top: 16px; }
+.menu-tabs { margin: 0 0 16px; }
+.menu-tabs a:hover { background: #dce9df; color: var(--ink); }
+.menu-tabs a[aria-current] { background: var(--green); color: white; }
+.nowrap { white-space: nowrap; }
 .identifier { display: block; overflow-wrap: anywhere; }
 .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr)); gap: 16px; }
 .facts dt { color: var(--muted); font-size: .85rem; }
